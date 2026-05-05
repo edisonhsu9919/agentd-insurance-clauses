@@ -1,0 +1,52 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+
+# Node (in case frontend overlay tooling is added later)
+node_modules/
+.next/
+.turbo/
+
+# Environment / secrets
+.env
+*.env
+*.env.local
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local clause data — never commit imported clause text or job artifacts
+data/
+artifacts/
+uploads/
+imports/
+*.xlsx
+*.xls
+*.csv
+*.parquet
+*.db
+*.sqlite
+
+# Local clause workspace produced by the clause-import agent
+.agentd/
+sessions/
+outputs/
+
+# Logs
+*.log
+debug/

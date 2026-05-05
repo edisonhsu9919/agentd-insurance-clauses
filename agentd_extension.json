@@ -1,0 +1,41 @@
+{
+  "name": "agentd-insurance-clauses",
+  "display_name": "保险条款库",
+  "description": "私有保险条款库扩展，用于条款导入、审核、入库和召回。",
+  "version": "0.1.0",
+  "enabled": true,
+  "visibility": "all",
+  "nav": {
+    "label": "保险条款库",
+    "href": "/extensions/agentd-insurance-clauses",
+    "order": 40
+  },
+  "backend": {
+    "router": "backend.router:router",
+    "router_prefix": "/api/extensions/agentd-insurance-clauses",
+    "tools": "backend.tools:get_tools",
+    "prompt_fragment": "backend/prompt.md",
+    "agent_profiles": [
+      {
+        "name": "clause_importer",
+        "display_name": "Clause Import Agent",
+        "prompt_path": "backend/prompts/clause_importer.md",
+        "allowed_tools": [
+          "list_dir",
+          "file_read",
+          "file_inspect",
+          "bash",
+          "script",
+          "file_write",
+          "clause_import_items_ingest"
+        ],
+        "default_permission_mode": "fsd",
+        "prompt_mode": "minimal_task"
+      }
+    ]
+  },
+  "frontend": {
+    "page_kind": "generic_extension",
+    "page_schema_endpoint": "/api/extensions/agentd-insurance-clauses/page-schema"
+  }
+}
