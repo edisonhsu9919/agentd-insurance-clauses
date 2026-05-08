@@ -62,8 +62,19 @@ def test_clause_extension_registers_import_agent_profile(monkeypatch):
 
     assert profile is not None
     assert profile.extension_name == "agentd-insurance-clauses"
-    assert "clause_import_items_ingest" in profile.allowed_tools
+    assert profile.allowed_tools == ["list_dir", "file_read", "clause_atom_emit_batch"]
     assert "dedicated insurance clause import agent" in profile.content
+    assert "Read the source manifest first" in profile.content
+    assert "clause_atom_emit_batch" in profile.content
+    assert "validate it, run duplicate checks, and ingest it" in profile.content
+    assert "Required JSON artifact" not in profile.content
+    assert "top-level field" in profile.content
+
+
+def test_clause_extension_manifest_is_v020(monkeypatch):
+    runtime = _load_clause_extension(monkeypatch)
+
+    assert runtime.manifest.version == "0.2.0"
 
 
 def test_clause_extension_tools_enter_registry(monkeypatch):
@@ -75,6 +86,7 @@ def test_clause_extension_tools_enter_registry(monkeypatch):
 
     for name in (
         "clause_import_items_ingest",
+        "clause_atom_emit_batch",
         "clause_catalog",
         "clause_search",
         "clause_read",
@@ -473,7 +485,7 @@ async def test_start_import_job_creates_hidden_clause_import_run(monkeypatch, tm
     job = SimpleNamespace(
         id=uuid.uuid4(),
         status="uploaded",
-        summary={"uploaded_files": [str(tmp_path / "source.docx")]},
+        summary={"uploaded_files": [str(tmp_path / "source.txt")]},
         upload_root=str(tmp_path / "uploads"),
         artifact_root=str(tmp_path / "artifacts"),
         import_session_id=None,
@@ -483,7 +495,7 @@ async def test_start_import_job_creates_hidden_clause_import_run(monkeypatch, tm
     )
     Path(job.upload_root).mkdir(parents=True)
     Path(job.artifact_root).mkdir(parents=True)
-    (Path(job.upload_root) / "source.docx").write_bytes(b"docx")
+    (Path(job.upload_root) / "source.txt").write_text("完整条款原文", encoding="utf-8")
     session = SimpleNamespace(id=session_id, model_id="test-model")
     run = SimpleNamespace(id=run_id)
     db = AsyncMock()
@@ -517,16 +529,656 @@ async def test_start_import_job_creates_hidden_clause_import_run(monkeypatch, tm
     assert payload["tool_profile"] == "child"
     assert payload["allowed_tools"] == service.IMPORT_ALLOWED_TOOLS
     assert "clause_atoms.json" in payload["user_message"]
+    assert "manifest_path:" in payload["user_message"]
+    assert "source_count: 1" in payload["user_message"]
+    assert "Do not read original uploads" in payload["user_message"]
     session_dir = tmp_path / "sessions" / str(session_id)
     assert Path(job.upload_root).is_relative_to(session_dir)
     assert Path(job.artifact_root).is_relative_to(session_dir)
-    assert (Path(job.upload_root) / "source.docx").read_bytes() == b"docx"
+    assert (Path(job.upload_root) / "source.txt").read_text(encoding="utf-8") == "完整条款原文"
+    preprocessing = job.summary["preprocessing"]
+    assert preprocessing["status"] == "ok"
+    assert preprocessing["total_text_chars"] == len("完整条款原文")
+    assert Path(preprocessing["manifest_path"]).is_file()
+    assert Path(preprocessing["system_manifest_path"]).is_file()
+    assert (Path(preprocessing["source_dir"]) / "source_001.md").is_file()
+    assert job.summary["import_pipeline"]["mode"] == "direct"
     from workspace.manager import validate_path
     assert validate_path(str(session_dir), job.upload_root) == str(Path(job.upload_root).resolve())
     assert str(session_dir) in payload["user_message"]
     assert job.import_session_id == session_id
     assert job.agent_run_id == run_id
     assert job.status == "running"
+
+
+@pytest.mark.asyncio
+async def test_preprocess_import_job_sources_writes_manifest_and_normalized_text(monkeypatch, tmp_path):
+    _load_clause_extension(monkeypatch)
+    preprocess = importlib.import_module("agentd_ext_agentd_insurance_clauses.backend.preprocess")
+
+    upload_root = tmp_path / "uploads"
+    artifact_root = tmp_path / "artifacts"
+    upload_root.mkdir()
+    artifact_root.mkdir()
+    (upload_root / ".DS_Store").write_bytes(b"metadata")
+    (upload_root / "clause.txt").write_text("第一条 完整条款原文", encoding="utf-8")
+    job = SimpleNamespace(
+        upload_root=str(upload_root),
+        artifact_root=str(artifact_root),
+        summary={},
+    )
+
+    result = await preprocess.preprocess_import_job_sources(job)
+
+    assert result["status"] == "ok"
+    assert result["ok_count"] == 1
+    assert result["skipped_count"] == 1
+    manifest_path = Path(result["manifest_path"])
+    source_path = Path(result["source_dir"]) / "source_001.md"
+    assert manifest_path.is_file()
+    assert source_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["schema_version"] == "insurance_clause_sources.v1"
+    assert manifest["total_text_chars"] == len("第一条 完整条款原文")
+    assert manifest["files"][0]["source_id"] == "source_001"
+    assert "original_path" not in manifest["files"][0]
+    system_manifest = json.loads(Path(result["system_manifest_path"]).read_text(encoding="utf-8"))
+    assert system_manifest["files"][0]["extraction_status"] == "skipped"
+    assert "original_path" in system_manifest["files"][1]
+    assert "完整条款原文" in source_path.read_text(encoding="utf-8")
+    assert "original_path:" not in source_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_large_import_starts_forced_chunk_run(monkeypatch, tmp_path):
+    _load_clause_extension(monkeypatch)
+    service = _service_module()
+    user_id = uuid.uuid4()
+    session_id = uuid.uuid4()
+    run_id = uuid.uuid4()
+    upload_root = tmp_path / "uploads"
+    artifact_root = tmp_path / "artifacts"
+    upload_root.mkdir()
+    artifact_root.mkdir()
+    for index in range(1, 56):
+        (upload_root / f"source-{index:03d}.txt").write_text(f"完整条款原文 {index}", encoding="utf-8")
+    job = SimpleNamespace(
+        id=uuid.uuid4(),
+        status="uploaded",
+        summary={"uploaded_files": []},
+        upload_root=str(upload_root),
+        artifact_root=str(artifact_root),
+        import_session_id=None,
+        agent_run_id=None,
+        current_phase="",
+        updated_at=None,
+    )
+    db = AsyncMock()
+    db.flush = AsyncMock()
+    monkeypatch.setattr(
+        service.session_svc,
+        "create_session",
+        AsyncMock(return_value=SimpleNamespace(id=session_id, model_id="test-model")),
+    )
+    monkeypatch.setattr(
+        service.session_svc,
+        "create_message",
+        AsyncMock(return_value=SimpleNamespace(id=uuid.uuid4())),
+    )
+    monkeypatch.setattr(service.session_svc, "update_session_status", AsyncMock())
+    enqueue = AsyncMock(return_value=SimpleNamespace(id=run_id))
+    monkeypatch.setattr(service, "enqueue_start", enqueue)
+
+    await service.start_import_job(db, job=job, user_id=user_id, user_root=str(tmp_path))
+
+    pipeline = job.summary["import_pipeline"]
+    assert pipeline["mode"] == "forced_chunk"
+    assert pipeline["chunk_count"] == 3
+    assert pipeline["chunks"][0]["status"] == "queued"
+    user_message = enqueue.await_args.kwargs["payload"]["user_message"]
+    assert "mode: forced_chunk" in user_message
+    assert "chunk_index: 1" in user_message
+    assert "chunk_source_ids: source_001" in user_message
+    assert "clause_atom_emit_batch" in user_message
+    assert "Do not write clause_atoms_part_NNN.json" in user_message
+
+
+@pytest.mark.asyncio
+async def test_ingest_clause_atoms_merges_part_artifacts(monkeypatch, tmp_path):
+    _load_clause_extension(monkeypatch)
+    service = _service_module()
+    artifact_root = tmp_path / "artifacts"
+    artifact_root.mkdir()
+    part_payload = {
+        "schema_version": "insurance_clauses.v1",
+        "source_summary": {
+            "files": ["source_001.md"],
+            "importability": "importable",
+            "notes": ["part ok"],
+        },
+        "items": [{
+            "clause_type": "main",
+            "name": "测试条款",
+            "category": "企业财产险",
+            "is_active": True,
+            "content": "完整条款原文",
+            "applicable_main_clauses": [],
+            "tags": [],
+            "source_ref": {"file": "source_001.md"},
+            "metadata": {},
+        }],
+    }
+    (artifact_root / "clause_atoms_part_001.json").write_text(
+        json.dumps(part_payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    job_id = uuid.uuid4()
+    job = SimpleNamespace(
+        id=job_id,
+        status="running",
+        artifact_root=str(artifact_root),
+        summary={},
+        current_phase="",
+        completed_at=None,
+        updated_at=None,
+    )
+
+    class FakeDb:
+        execute = AsyncMock()
+        flush = AsyncMock()
+
+        def add(self, item):
+            pass
+
+    async def build_item(db, job_id, ordinal, atom):
+        return SimpleNamespace(
+            id=uuid.uuid4(),
+            job_id=job_id,
+            ordinal=ordinal,
+            clause_type=atom["clause_type"],
+            name=atom["name"],
+            normalized_name=service.normalize_name(atom["name"]),
+            category=atom["category"],
+            is_active=True,
+            content=atom["content"],
+            content_hash_exact="exact",
+            content_hash_normalized="normalized",
+            applicable_main_clauses=[],
+            tags=[],
+            source_ref=atom["source_ref"],
+            metadata_json={},
+            validation_status="valid",
+            review_status="pending",
+            duplicate_name_clause_id=None,
+            duplicate_content_clause_id=None,
+            warnings=[],
+            errors=[],
+            created_at=None,
+            updated_at=None,
+        )
+
+    monkeypatch.setattr(service, "_build_import_item", build_item)
+
+    result = await service.ingest_clause_atoms(FakeDb(), job=job)
+
+    assert result["status"] == "extracted"
+    assert (artifact_root / "clause_atoms.json").is_file()
+    assert job.summary["merged_part_count"] == 1
+    assert job.summary["item_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_emit_clause_atom_batch_writes_json_safe_part_artifact(monkeypatch, tmp_path):
+    _load_clause_extension(monkeypatch)
+    service = _service_module()
+    artifact_root = tmp_path / "artifacts"
+    source_dir = artifact_root / "preprocessed_sources"
+    source_dir.mkdir(parents=True)
+    source_path = source_dir / "source_001.md"
+    source_text = "第一条 以下称\"共保人\"。\n第二条 路径 C:\\claims\\2026。"
+    source_path.write_text(
+        "---\nsource_id: source_001\noriginal_filename: clause.docx\nkind: docx\n---\n\n" + source_text,
+        encoding="utf-8",
+    )
+    manifest = {
+        "schema_version": "insurance_clause_sources.v1",
+        "source_count": 1,
+        "files": [{
+            "source_id": "source_001",
+            "original_filename": "clause.docx",
+            "normalized_text_path": str(source_path),
+            "kind": "docx",
+            "text_chars": len(source_text),
+            "warnings": [],
+        }],
+    }
+    manifest_path = source_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    job = SimpleNamespace(
+        id=uuid.uuid4(),
+        artifact_root=str(artifact_root),
+        summary={
+            "preprocessing": {"manifest_path": str(manifest_path), "source_dir": str(source_dir)},
+            "import_pipeline": {
+                "mode": "forced_chunk",
+                "current_chunk_index": 1,
+                "chunk_count": 1,
+                "completed_chunks": [],
+                "failed_chunks": [],
+                "chunks": [{
+                    "index": 1,
+                    "source_ids": ["source_001"],
+                    "source_range": "source_001",
+                    "artifact_path": str(artifact_root / "clause_atoms_part_001.json"),
+                    "status": "queued",
+                }],
+            },
+        },
+        updated_at=None,
+    )
+
+    class FakeDb:
+        flush = AsyncMock()
+
+    result = await service.emit_clause_atom_batch(
+        FakeDb(),
+        job=job,
+        chunk_index=1,
+        items=[{
+            "source_id": "source_001",
+            "name": "企业财产保险附加共保人保险条款",
+            "clause_type": "additional",
+            "category": "企业财产险",
+            "applicable_main_clauses": ["企业财产保险"],
+            "tags": ["共保人"],
+            "metadata": {"version": "2026版"},
+        }],
+    )
+
+    assert result["accepted"] == 1
+    artifact = json.loads((artifact_root / "clause_atoms_part_001.json").read_text(encoding="utf-8"))
+    assert artifact["items"][0]["content"] == source_text
+    assert artifact["items"][0]["metadata"]["original_filename"] == "clause.docx"
+    assert artifact["source_summary"]["emitted_source_ids"] == ["source_001"]
+
+    again = await service.emit_clause_atom_batch(
+        FakeDb(),
+        job=job,
+        chunk_index=1,
+        items=[{
+            "source_id": "source_001",
+            "name": "企业财产保险附加共保人保险条款",
+            "clause_type": "additional",
+            "category": "企业财产险",
+            "applicable_main_clauses": ["企业财产保险"],
+            "tags": ["共保人"],
+            "metadata": {"version": "2026版"},
+        }],
+    )
+    assert again["already_accepted"] == 1
+
+    conflict = await service.emit_clause_atom_batch(
+        FakeDb(),
+        job=job,
+        chunk_index=1,
+        items=[{
+            "source_id": "source_001",
+            "name": "不同条款名称",
+            "clause_type": "additional",
+            "category": "企业财产险",
+        }],
+    )
+    assert conflict["conflicts"][0]["source_id"] == "source_001"
+
+
+@pytest.mark.asyncio
+async def test_emit_clause_atom_batch_rejects_bad_items_without_failing_batch(monkeypatch, tmp_path):
+    _load_clause_extension(monkeypatch)
+    service = _service_module()
+    artifact_root = tmp_path / "artifacts"
+    source_dir = artifact_root / "preprocessed_sources"
+    source_dir.mkdir(parents=True)
+    source_path = source_dir / "source_001.md"
+    source_path.write_text("---\nsource_id: source_001\n---\n\n完整条款原文", encoding="utf-8")
+    manifest_path = source_dir / "manifest.json"
+    manifest_path.write_text(json.dumps({
+        "schema_version": "insurance_clause_sources.v1",
+        "files": [{
+            "source_id": "source_001",
+            "original_filename": "source.docx",
+            "normalized_text_path": str(source_path),
+            "kind": "docx",
+            "text_chars": 6,
+            "warnings": [],
+        }],
+    }), encoding="utf-8")
+    job = SimpleNamespace(
+        id=uuid.uuid4(),
+        artifact_root=str(artifact_root),
+        summary={
+            "preprocessing": {"manifest_path": str(manifest_path), "source_dir": str(source_dir)},
+            "import_pipeline": {
+                "mode": "forced_chunk",
+                "current_chunk_index": 1,
+                "chunks": [{
+                    "index": 1,
+                    "source_ids": ["source_001"],
+                    "source_range": "source_001",
+                    "artifact_path": str(artifact_root / "clause_atoms_part_001.json"),
+                    "status": "queued",
+                }],
+            },
+        },
+        updated_at=None,
+    )
+
+    class FakeDb:
+        flush = AsyncMock()
+
+    result = await service.emit_clause_atom_batch(
+        FakeDb(),
+        job=job,
+        chunk_index=1,
+        items=[
+            {"source_id": "source_001", "name": "", "clause_type": "main", "category": "企业财产险"},
+            {"source_id": "source_999", "name": "越界", "clause_type": "main", "category": "企业财产险"},
+            {"source_id": "source_001", "name": "有效条款", "clause_type": "main", "category": "企业财产险"},
+        ],
+    )
+
+    assert result["accepted"] == 1
+    assert len(result["rejected"]) == 2
+    assert result["artifact_items"] == 1
+
+
+def test_refresh_preprocessing_paths_rewrites_manifest_normalized_paths(monkeypatch, tmp_path):
+    _load_clause_extension(monkeypatch)
+    service = _service_module()
+    artifact_root = tmp_path / "new-artifacts"
+    source_dir = artifact_root / "preprocessed_sources"
+    source_dir.mkdir(parents=True)
+    (source_dir / "source_001.md").write_text("new source", encoding="utf-8")
+    old_path = tmp_path / "old-artifacts" / "preprocessed_sources" / "source_001.md"
+    payload = {
+        "schema_version": "insurance_clause_sources.v1",
+        "files": [{
+            "source_id": "source_001",
+            "original_filename": "source.docx",
+            "normalized_text_path": str(old_path),
+            "kind": "docx",
+            "text_chars": 10,
+            "warnings": [],
+        }],
+    }
+    (source_dir / "manifest.json").write_text(json.dumps(payload), encoding="utf-8")
+    (source_dir / "manifest.system.json").write_text(json.dumps(payload), encoding="utf-8")
+    job = SimpleNamespace(
+        artifact_root=str(artifact_root),
+        summary={
+            "preprocessing": {
+                "manifest_path": str(old_path.parent / "manifest.json"),
+                "system_manifest_path": str(old_path.parent / "manifest.system.json"),
+                "source_dir": str(old_path.parent),
+            },
+            "import_pipeline": {
+                "mode": "forced_chunk",
+                "chunks": [{
+                    "index": 1,
+                    "artifact_path": str(tmp_path / "old-artifacts" / "clause_atoms_part_001.json"),
+                }],
+            },
+        },
+    )
+
+    service._refresh_preprocessing_paths(job)
+
+    refreshed = json.loads((source_dir / "manifest.json").read_text(encoding="utf-8"))
+    refreshed_system = json.loads((source_dir / "manifest.system.json").read_text(encoding="utf-8"))
+    expected_path = str(source_dir / "source_001.md")
+    assert refreshed["files"][0]["normalized_text_path"] == expected_path
+    assert refreshed_system["files"][0]["normalized_text_path"] == expected_path
+    assert job.summary["preprocessing"]["manifest_path"] == str(source_dir / "manifest.json")
+    assert job.summary["import_pipeline"]["chunks"][0]["artifact_path"] == str(artifact_root / "clause_atoms_part_001.json")
+
+
+@pytest.mark.asyncio
+async def test_emit_clause_atom_batch_uses_current_root_when_manifest_path_is_stale(monkeypatch, tmp_path):
+    _load_clause_extension(monkeypatch)
+    service = _service_module()
+    artifact_root = tmp_path / "new-artifacts"
+    source_dir = artifact_root / "preprocessed_sources"
+    source_dir.mkdir(parents=True)
+    stale_source = tmp_path / "old-artifacts" / "preprocessed_sources" / "source_026.md"
+    source_path = source_dir / "source_026.md"
+    source_path.write_text("---\nsource_id: source_026\n---\n\n当前批次条款原文", encoding="utf-8")
+    manifest_path = source_dir / "manifest.json"
+    manifest_path.write_text(json.dumps({
+        "schema_version": "insurance_clause_sources.v1",
+        "files": [{
+            "source_id": "source_026",
+            "original_filename": "source.docx",
+            "normalized_text_path": str(stale_source),
+            "kind": "docx",
+            "text_chars": 8,
+            "warnings": [],
+        }],
+    }), encoding="utf-8")
+    job = SimpleNamespace(
+        id=uuid.uuid4(),
+        artifact_root=str(artifact_root),
+        summary={
+            "preprocessing": {"manifest_path": str(manifest_path), "source_dir": str(source_dir)},
+            "import_pipeline": {
+                "mode": "forced_chunk",
+                "current_chunk_index": 2,
+                "chunks": [{
+                    "index": 2,
+                    "source_ids": ["source_026"],
+                    "source_range": "source_026",
+                    "artifact_path": str(artifact_root / "clause_atoms_part_002.json"),
+                    "status": "queued",
+                }],
+            },
+        },
+        updated_at=None,
+    )
+
+    class FakeDb:
+        flush = AsyncMock()
+
+    result = await service.emit_clause_atom_batch(
+        FakeDb(),
+        job=job,
+        chunk_index=2,
+        items=[{"source_id": "source_026", "name": "当前批次条款", "clause_type": "main", "category": "企业财产险"}],
+    )
+
+    assert result["accepted"] == 1
+    artifact = json.loads((artifact_root / "clause_atoms_part_002.json").read_text(encoding="utf-8"))
+    assert artifact["items"][0]["content"] == "当前批次条款原文"
+
+
+@pytest.mark.asyncio
+async def test_maybe_auto_ingest_generated_part_artifact(monkeypatch, tmp_path):
+    _load_clause_extension(monkeypatch)
+    service = _service_module()
+    artifact_root = tmp_path / "artifacts"
+    source_dir = artifact_root / "preprocessed_sources"
+    source_dir.mkdir(parents=True)
+    source_path = source_dir / "source_001.md"
+    source_path.write_text("---\nsource_id: source_001\n---\n\n完整条款原文", encoding="utf-8")
+    manifest_path = source_dir / "manifest.json"
+    manifest_path.write_text(json.dumps({
+        "schema_version": "insurance_clause_sources.v1",
+        "files": [{
+            "source_id": "source_001",
+            "original_filename": "source.docx",
+            "normalized_text_path": str(source_path),
+            "kind": "docx",
+            "text_chars": 6,
+            "warnings": [],
+        }],
+    }), encoding="utf-8")
+    run_id = uuid.uuid4()
+    job = SimpleNamespace(
+        id=uuid.uuid4(),
+        status="running",
+        agent_run_id=run_id,
+        artifact_root=str(artifact_root),
+        summary={
+            "preprocessing": {"manifest_path": str(manifest_path), "source_dir": str(source_dir)},
+            "import_pipeline": {
+                "mode": "forced_chunk",
+                "current_chunk_index": 1,
+                "chunk_count": 1,
+                "completed_chunks": [],
+                "failed_chunks": [],
+                "chunks": [{
+                    "index": 1,
+                    "source_ids": ["source_001"],
+                    "source_range": "source_001",
+                    "artifact_path": str(artifact_root / "clause_atoms_part_001.json"),
+                    "status": "queued",
+                }],
+            },
+        },
+        import_session_id=None,
+        current_phase="",
+        error=None,
+        completed_at=None,
+        updated_at=None,
+    )
+
+    class FakeDb:
+        execute = AsyncMock()
+
+        async def get(self, model, item_id):
+            return SimpleNamespace(id=item_id, status="completed", error=None, payload={"model_id": "test-model"})
+
+        async def flush(self):
+            pass
+
+        def add(self, item):
+            pass
+
+    async def build_item(db, job_id, ordinal, atom):
+        return SimpleNamespace(
+            id=uuid.uuid4(),
+            job_id=job_id,
+            ordinal=ordinal,
+            clause_type=atom["clause_type"],
+            name=atom["name"],
+            normalized_name=service.normalize_name(atom["name"]),
+            category=atom["category"],
+            is_active=True,
+            content=atom["content"],
+            content_hash_exact="exact",
+            content_hash_normalized="normalized",
+            applicable_main_clauses=[],
+            tags=[],
+            source_ref=atom["source_ref"],
+            metadata_json=atom["metadata"],
+            validation_status="valid",
+            review_status="pending",
+            duplicate_name_clause_id=None,
+            duplicate_content_clause_id=None,
+            warnings=[],
+            errors=[],
+            created_at=None,
+            updated_at=None,
+        )
+
+    monkeypatch.setattr(service, "_build_import_item", build_item)
+    await service.emit_clause_atom_batch(
+        FakeDb(),
+        job=job,
+        chunk_index=1,
+        items=[{"source_id": "source_001", "name": "有效条款", "clause_type": "main", "category": "企业财产险"}],
+    )
+
+    await service.maybe_auto_ingest_import_job(FakeDb(), job=job)
+
+    assert job.status == "extracted"
+    assert job.summary["import_pipeline"]["completed_chunks"][0]["index"] == 1
+    assert job.summary["item_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_forced_chunk_completion_enqueues_next_chunk(monkeypatch, tmp_path):
+    _load_clause_extension(monkeypatch)
+    service = _service_module()
+    artifact_root = tmp_path / "artifacts"
+    artifact_root.mkdir()
+    (artifact_root / "clause_atoms_part_001.json").write_text(json.dumps({
+        "schema_version": "insurance_clauses.v1",
+        "source_summary": {"files": ["source_001.md"], "importability": "importable", "notes": []},
+        "items": [],
+    }), encoding="utf-8")
+    run_id = uuid.uuid4()
+    job = SimpleNamespace(
+        id=uuid.uuid4(),
+        status="running",
+        agent_run_id=run_id,
+        artifact_root=str(artifact_root),
+        summary={
+            "preprocessing": {
+                "manifest_path": str(artifact_root / "preprocessed_sources" / "manifest.json"),
+                "source_dir": str(artifact_root / "preprocessed_sources"),
+                "source_count": 2,
+            },
+            "import_pipeline": {
+                "mode": "forced_chunk",
+                "chunk_count": 2,
+                "current_chunk_index": 1,
+                "completed_chunks": [],
+                "failed_chunks": [],
+                "chunks": [
+                    {
+                        "index": 1,
+                        "source_ids": ["source_001"],
+                        "source_range": "source_001",
+                        "artifact_path": str(artifact_root / "clause_atoms_part_001.json"),
+                        "status": "queued",
+                    },
+                    {
+                        "index": 2,
+                        "source_ids": ["source_002"],
+                        "source_range": "source_002",
+                        "artifact_path": str(artifact_root / "clause_atoms_part_002.json"),
+                        "status": "pending",
+                    },
+                ],
+            },
+        },
+        import_session_id=None,
+        current_phase="",
+        error=None,
+        completed_at=None,
+        updated_at=None,
+    )
+
+    class FakeDb:
+        async def get(self, model, item_id):
+            return SimpleNamespace(id=item_id, status="completed", error=None, model_id="test-model")
+
+        async def flush(self):
+            pass
+
+    enqueue_next = AsyncMock(return_value=SimpleNamespace(id=uuid.uuid4()))
+    monkeypatch.setattr(service, "_enqueue_import_agent_run", enqueue_next)
+
+    await service.maybe_auto_ingest_import_job(
+        FakeDb(),
+        job=job,
+        user_id=uuid.uuid4(),
+        user_root=str(tmp_path),
+    )
+
+    pipeline = job.summary["import_pipeline"]
+    assert pipeline["completed_chunks"][0]["index"] == 1
+    assert pipeline["current_chunk_index"] == 2
+    assert job.status == "running"
+    enqueue_next.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -586,8 +1238,12 @@ def test_clause_import_write_routes_require_admin(monkeypatch):
         ("GET", "/import-jobs/{job_id}/items"),
         ("PATCH", "/import-jobs/{job_id}/items/{item_id}"),
         ("POST", "/import-jobs/{job_id}/items/bulk-review"),
+        ("POST", "/import-jobs/{job_id}/items/bulk-update"),
         ("POST", "/import-jobs/{job_id}/commit"),
+        ("POST", "/clauses/bulk-delete"),
+        ("POST", "/clauses/bulk-update"),
         ("PATCH", "/clauses/{clause_id}"),
+        ("DELETE", "/clauses/{clause_id}"),
     }
     seen = set()
     for route in runtime.router.router.routes:
@@ -655,3 +1311,224 @@ async def test_clause_search_response_meta_uses_limit_offset(monkeypatch):
     )
 
     assert response["meta"] == {"total": 450, "page": 3, "page_size": 50}
+
+
+@pytest.mark.asyncio
+async def test_update_clause_supports_v011_management_fields(monkeypatch):
+    _load_clause_extension(monkeypatch)
+    service = _service_module()
+
+    class FakeDb:
+        flushed = False
+
+        async def flush(self):
+            self.flushed = True
+
+    clause = SimpleNamespace(
+        clause_type="main",
+        category="企业财产险",
+        is_active=True,
+        applicable_main_clauses=[],
+        tags=[],
+        metadata_json={},
+        updated_at=None,
+    )
+    db = FakeDb()
+
+    updated = await service.update_clause(
+        db,
+        clause=clause,
+        updates={
+            "clause_type": "additional",
+            "category": "工程险",
+            "applicable_main_clauses": ["工程保险"],
+            "tags": ["bulk"],
+            "is_active": False,
+        },
+    )
+
+    assert updated.clause_type == "additional"
+    assert updated.category == "工程险"
+    assert updated.applicable_main_clauses == ["工程保险"]
+    assert updated.tags == ["bulk"]
+    assert updated.is_active is False
+    assert db.flushed is True
+
+
+@pytest.mark.asyncio
+async def test_update_clause_rejects_unknown_category(monkeypatch):
+    _load_clause_extension(monkeypatch)
+    service = _service_module()
+
+    with pytest.raises(service.ClauseServiceError) as exc:
+        await service.update_clause(
+            SimpleNamespace(flush=AsyncMock()),
+            clause=SimpleNamespace(),
+            updates={"category": "火星险"},
+        )
+
+    assert exc.value.code == "BAD_CATEGORY"
+    assert "企业财产险" in exc.value.message
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_import_items_revalidates_and_preserves_review_status(monkeypatch):
+    _load_clause_extension(monkeypatch)
+    service = _service_module()
+
+    class FakeDb:
+        flushed = False
+
+        async def flush(self):
+            self.flushed = True
+
+    job = SimpleNamespace(id=uuid.uuid4(), status="extracted", updated_at=None)
+    item = SimpleNamespace(
+        id=uuid.uuid4(),
+        job_id=job.id,
+        clause_type="main",
+        name="测试条款",
+        normalized_name="测试条款",
+        category="企业财产险",
+        is_active=True,
+        content="完整条款原文",
+        content_hash_normalized="hash",
+        applicable_main_clauses=[],
+        tags=[],
+        validation_status="valid",
+        review_status="approved",
+        duplicate_name_clause_id=None,
+        duplicate_content_clause_id=None,
+        warnings=[],
+        errors=[],
+        updated_at=None,
+    )
+    monkeypatch.setattr(service, "list_import_items", AsyncMock(return_value=[item]))
+    monkeypatch.setattr(
+        service,
+        "validate_candidate",
+        AsyncMock(return_value=service.DuplicateResult(
+            "warning",
+            None,
+            None,
+            [{"code": "missing_applicable_main_clauses", "message": "missing"}],
+            [],
+        )),
+    )
+
+    updated = await service.bulk_update_import_items(
+        FakeDb(),
+        job=job,
+        item_ids=[item.id],
+        updates={
+            "clause_type": "additional",
+            "category": "工程险",
+            "applicable_main_clauses": ["工程保险"],
+        },
+    )
+
+    assert updated == [item]
+    assert item.clause_type == "additional"
+    assert item.category == "工程险"
+    assert item.applicable_main_clauses == ["工程保险"]
+    assert item.validation_status == "warning"
+    assert item.review_status == "approved"
+    assert job.status == "reviewing"
+
+
+@pytest.mark.asyncio
+async def test_maybe_auto_ingest_completed_run_calls_ingest(monkeypatch):
+    _load_clause_extension(monkeypatch)
+    service = _service_module()
+
+    run_id = uuid.uuid4()
+    job = SimpleNamespace(
+        status="running",
+        agent_run_id=run_id,
+        summary={},
+    )
+
+    class FakeDb:
+        async def get(self, model, item_id):
+            return SimpleNamespace(id=item_id, status="completed", error=None)
+
+        async def flush(self):
+            pass
+
+    ingest = AsyncMock(return_value={"status": "extracted", "items": []})
+    monkeypatch.setattr(service, "ingest_clause_atoms", ingest)
+
+    result = await service.maybe_auto_ingest_import_job(FakeDb(), job=job)
+
+    assert result is job
+    ingest.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_maybe_auto_ingest_failed_run_salvages_valid_artifact(monkeypatch):
+    _load_clause_extension(monkeypatch)
+    service = _service_module()
+
+    run_id = uuid.uuid4()
+    job = SimpleNamespace(
+        status="running",
+        agent_run_id=run_id,
+        summary={},
+    )
+
+    class FakeDb:
+        async def get(self, model, item_id):
+            return SimpleNamespace(id=item_id, status="failed", error="provider connection failed")
+
+        async def flush(self):
+            pass
+
+    async def ingest(db, *, job, artifact_path=None):
+        job.status = "extracted"
+        job.summary = {**(job.summary or {}), "artifact_path": "/tmp/clause_atoms.json"}
+        return {"status": "extracted", "items": []}
+
+    monkeypatch.setattr(service, "ingest_clause_atoms", ingest)
+
+    await service.maybe_auto_ingest_import_job(FakeDb(), job=job)
+
+    assert job.status == "extracted"
+    assert job.summary["agent_run_status"] == "failed"
+    assert job.summary["artifact_available"] is True
+    assert job.summary["artifact_ingested_after_failed_run"] is True
+
+
+@pytest.mark.asyncio
+async def test_maybe_auto_ingest_invalid_artifact_sets_artifact_invalid(monkeypatch):
+    _load_clause_extension(monkeypatch)
+    service = _service_module()
+
+    run_id = uuid.uuid4()
+    job = SimpleNamespace(
+        status="running",
+        agent_run_id=run_id,
+        artifact_root="/tmp/import",
+        summary={},
+        error=None,
+        current_phase="",
+        completed_at=None,
+        updated_at=None,
+    )
+
+    class FakeDb:
+        async def get(self, model, item_id):
+            return SimpleNamespace(id=item_id, status="completed", error=None)
+
+        async def flush(self):
+            pass
+
+    async def fail_ingest(*args, **kwargs):
+        raise service.ClauseServiceError("INVALID_ARTIFACT", "Unsupported clause artifact schema_version", 400)
+
+    monkeypatch.setattr(service, "ingest_clause_atoms", fail_ingest)
+
+    await service.maybe_auto_ingest_import_job(FakeDb(), job=job)
+
+    assert job.status == "artifact_invalid"
+    assert job.summary["auto_ingest_attempted"] is True
+    assert "Unsupported clause artifact" in job.summary["artifact_validation_error"]

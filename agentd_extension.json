@@ -2,7 +2,7 @@
   "name": "agentd-insurance-clauses",
   "display_name": "保险条款库",
   "description": "私有保险条款库扩展，用于条款导入、审核、入库和召回。",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "enabled": true,
   "visibility": "all",
   "nav": {
@@ -23,11 +23,7 @@
         "allowed_tools": [
           "list_dir",
           "file_read",
-          "file_inspect",
-          "bash",
-          "script",
-          "file_write",
-          "clause_import_items_ingest"
+          "clause_atom_emit_batch"
         ],
         "default_permission_mode": "fsd",
         "prompt_mode": "minimal_task"

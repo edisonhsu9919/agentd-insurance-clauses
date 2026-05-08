@@ -19,6 +19,7 @@ import type {
 
 const EXTENSION_BASE = "/extensions/agentd-insurance-clauses";
 const POLL_MS = 3000;
+const CLAUSE_CATEGORIES = ["企业财产险", "工程险", "责任险", "其他"];
 
 type ReviewFilter = "all" | "importable" | "duplicate" | "confirm" | "fix";
 
@@ -34,11 +35,13 @@ export default function ClauseImportWorkbench() {
   const [filter, setFilter] = useState<ReviewFilter>("all");
   const [showHistory, setShowHistory] = useState(false);
   const [showDebugLog, setShowDebugLog] = useState(false);
+  const [bulkEditOpen, setBulkEditOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const readOnly = job?.status === "committed";
-  const canRestart = !!job && ["uploaded", "waiting_user", "extraction_failed"].includes(job.status);
+  const canRestart = !!job && ["uploaded", "waiting_user", "extraction_failed", "artifact_invalid"].includes(job.status);
+  const canRetryIngest = !!job && ["artifact_invalid", "extraction_failed", "partial_artifacts_ready"].includes(job.status);
   const summary = useMemo(() => getImportSummary(items), [items]);
   const focusedItem = useMemo(
     () => items.find((item) => item.id === focusedItemId) || items[0] || null,
@@ -63,8 +66,8 @@ export default function ClauseImportWorkbench() {
   }, []);
 
   const loadJobDetail = useCallback(async (jobId: string) => {
-    const [jobData, itemData, messageData] = await Promise.all([
-      apiFetch<{ job: ClauseImportJob }>(`${EXTENSION_BASE}/import-jobs/${jobId}`),
+    const jobData = await apiFetch<{ job: ClauseImportJob }>(`${EXTENSION_BASE}/import-jobs/${jobId}`);
+    const [itemData, messageData] = await Promise.all([
       apiFetch<{ items: ClauseImportItem[] }>(`${EXTENSION_BASE}/import-jobs/${jobId}/items`),
       apiFetch<{ messages: ClauseImportMessage[] }>(`${EXTENSION_BASE}/import-jobs/${jobId}/messages`),
     ]);
@@ -169,6 +172,30 @@ export default function ClauseImportWorkbench() {
     });
   };
 
+  const bulkUpdateItems = async (updates: Record<string, unknown>) => {
+    if (!job || readOnly || selectedIds.length === 0) return;
+    await runAction(async () => {
+      await apiFetch(`${EXTENSION_BASE}/import-jobs/${job.id}/items/bulk-update`, {
+        method: "POST",
+        body: JSON.stringify({ item_ids: selectedIds, updates }),
+      });
+      setBulkEditOpen(false);
+      await loadJobDetail(job.id);
+    });
+  };
+
+  const retryArtifactIngest = async () => {
+    if (!job) return;
+    await runAction(async () => {
+      await apiFetch(`${EXTENSION_BASE}/import-jobs/${job.id}/ingest`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      await loadJobDetail(job.id);
+      await loadJobs();
+    });
+  };
+
   const setItemReview = (item: ClauseImportItem, status: "approved" | "rejected") =>
     updateItem(item.id, { review_status: status });
 
@@ -263,11 +290,13 @@ export default function ClauseImportWorkbench() {
           messages={messages}
           busy={busy}
           canRestart={canRestart}
+          canRetryIngest={canRetryIngest}
           showHistory={showHistory}
           showDebugLog={showDebugLog}
           onFiles={setFiles}
           onStart={createAndStartJob}
           onRestart={startExistingJob}
+          onRetryIngest={retryArtifactIngest}
           onSelectJob={setSelectedJobId}
           onToggleHistory={() => setShowHistory((value) => !value)}
           onToggleDebugLog={() => setShowDebugLog((value) => !value)}
@@ -289,6 +318,8 @@ export default function ClauseImportWorkbench() {
           onFocus={setFocusedItemId}
           onToggleSelect={toggleSelect}
           onToggleAll={toggleSelectAllVisible}
+          onBulkEdit={() => setBulkEditOpen(true)}
+          onClearSelection={() => setSelectedIds([])}
           onImportSelected={importSelected}
         />
 
@@ -301,6 +332,13 @@ export default function ClauseImportWorkbench() {
           onReview={setItemReview}
         />
       </div>
+      {bulkEditOpen && (
+        <ImportItemsBulkEditDialog
+          count={selectedIds.length}
+          onClose={() => setBulkEditOpen(false)}
+          onSubmit={bulkUpdateItems}
+        />
+      )}
     </div>
   );
 }
@@ -312,11 +350,13 @@ function ImportAgentColumn({
   messages,
   busy,
   canRestart,
+  canRetryIngest,
   showHistory,
   showDebugLog,
   onFiles,
   onStart,
   onRestart,
+  onRetryIngest,
   onSelectJob,
   onToggleHistory,
   onToggleDebugLog,
@@ -327,11 +367,13 @@ function ImportAgentColumn({
   messages: ClauseImportMessage[];
   busy: boolean;
   canRestart: boolean;
+  canRetryIngest: boolean;
   showHistory: boolean;
   showDebugLog: boolean;
   onFiles: (files: FileList | null) => void;
   onStart: () => void;
   onRestart: () => void;
+  onRetryIngest: () => void;
   onSelectJob: (id: string) => void;
   onToggleHistory: () => void;
   onToggleDebugLog: () => void;
@@ -342,9 +384,11 @@ function ImportAgentColumn({
         files={files}
         busy={busy}
         canRestart={canRestart}
+        canRetryIngest={canRetryIngest}
         onFiles={onFiles}
         onStart={onStart}
         onRestart={onRestart}
+        onRetryIngest={onRetryIngest}
       />
       <ProgressPanel job={job} messages={messages} />
       <DisclosureButton
@@ -367,16 +411,20 @@ function UploadCard({
   files,
   busy,
   canRestart,
+  canRetryIngest,
   onFiles,
   onStart,
   onRestart,
+  onRetryIngest,
 }: {
   files: FileList | null;
   busy: boolean;
   canRestart: boolean;
+  canRetryIngest: boolean;
   onFiles: (files: FileList | null) => void;
   onStart: () => void;
   onRestart: () => void;
+  onRetryIngest: () => void;
 }) {
   return (
     <section className="rounded-[24px] bg-white/72 p-4 shadow-[0_12px_28px_rgba(42,41,51,0.045)]">
@@ -415,6 +463,16 @@ function UploadCard({
           </button>
         )}
       </div>
+      {canRetryIngest && (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={onRetryIngest}
+          className="mt-2 w-full rounded-full bg-bg-primary px-3 py-2 text-xs font-medium text-text-secondary transition hover:bg-bg-tertiary hover:text-text-primary disabled:opacity-50"
+        >
+          尝试重新校验 artifact
+        </button>
+      )}
     </section>
   );
 }
@@ -424,6 +482,7 @@ function ProgressPanel({ job, messages }: { job: ClauseImportJob | null; message
   const uploadedFiles = Array.isArray(job?.summary?.uploaded_files)
     ? job.summary.uploaded_files
     : null;
+  const preprocessing = getPreprocessingSummary(job);
   return (
     <section className="rounded-[24px] bg-white/72 p-4 shadow-[0_12px_28px_rgba(42,41,51,0.045)]">
       <div className="flex items-center justify-between gap-3">
@@ -434,6 +493,11 @@ function ProgressPanel({ job, messages }: { job: ClauseImportJob | null; message
       {uploadedFiles && (
         <p className="mt-3 rounded-[16px] bg-bg-primary px-3 py-2 text-xs text-text-secondary">
           已上传 {uploadedFiles.length} 个文件
+        </p>
+      )}
+      {preprocessing && (
+        <p className="mt-2 rounded-[16px] bg-bg-primary px-3 py-2 text-xs leading-5 text-text-secondary">
+          {preprocessing}
         </p>
       )}
     </section>
@@ -538,6 +602,8 @@ function ImportReviewList({
   onFocus,
   onToggleSelect,
   onToggleAll,
+  onBulkEdit,
+  onClearSelection,
   onImportSelected,
 }: {
   job: ClauseImportJob | null;
@@ -555,6 +621,8 @@ function ImportReviewList({
   onFocus: (id: string) => void;
   onToggleSelect: (id: string) => void;
   onToggleAll: () => void;
+  onBulkEdit: () => void;
+  onClearSelection: () => void;
   onImportSelected: () => void;
 }) {
   if (!job) {
@@ -563,7 +631,7 @@ function ImportReviewList({
   if (job.status === "running" || job.status === "waiting_user") {
     return <MainEmptyState text="正在识别条款，请稍等。完成后会在这里显示待确认条款。" loading />;
   }
-  if (["not_importable", "extraction_failed", "cancelled"].includes(job.status)) {
+  if (["not_importable", "extraction_failed", "artifact_invalid", "cancelled"].includes(job.status)) {
     return <MainEmptyState text={getJobFailureText(job)} />;
   }
   if (job.status === "committed") {
@@ -607,9 +675,25 @@ function ImportReviewList({
           </div>
         )}
         <div className="mt-4 flex flex-wrap items-center gap-2">
-          <button type="button" onClick={onToggleAll} className="btn-secondary h-8 px-3 text-xs">
-            全选/反选
-          </button>
+            <button type="button" onClick={onToggleAll} className="btn-secondary h-8 px-3 text-xs">
+              全选/反选
+            </button>
+            <button
+              type="button"
+              disabled={readOnly || selectedIds.length === 0}
+              onClick={onBulkEdit}
+              className="btn-secondary h-8 px-3 text-xs disabled:opacity-40"
+            >
+              批量修改字段
+            </button>
+            <button
+              type="button"
+              disabled={selectedIds.length === 0}
+              onClick={onClearSelection}
+              className="btn-secondary h-8 px-3 text-xs disabled:opacity-40"
+            >
+              清空选择
+            </button>
           {[
             ["all", "全部"],
             ["importable", "可导入"],
@@ -741,13 +825,26 @@ function ImportClausePreview({
             className="field-input"
           />
         </Field>
+        <Field label="类型">
+          <select
+            value={draft.clause_type}
+            disabled={readOnly}
+            onChange={(event) => setDraft({ ...draft, clause_type: event.target.value })}
+            className="field-input"
+          >
+            <option value="main">主险</option>
+            <option value="additional">附加险</option>
+          </select>
+        </Field>
         <Field label="险类">
-          <input
+          <select
             value={draft.category}
             disabled={readOnly}
             onChange={(event) => setDraft({ ...draft, category: event.target.value })}
             className="field-input"
-          />
+          >
+            {CLAUSE_CATEGORIES.map((item) => <option key={item} value={item}>{item}</option>)}
+          </select>
         </Field>
         <Field label="适用主险">
           <input
@@ -834,6 +931,83 @@ function MainEmptyState({ text, loading }: { text: string; loading?: boolean }) 
         {text}
       </div>
     </section>
+  );
+}
+
+function ImportItemsBulkEditDialog({
+  count,
+  onClose,
+  onSubmit,
+}: {
+  count: number;
+  onClose: () => void;
+  onSubmit: (updates: Record<string, unknown>) => void;
+}) {
+  const [clauseType, setClauseType] = useState("");
+  const [category, setCategory] = useState("");
+  const [applicableMainClauses, setApplicableMainClauses] = useState("");
+  const [isActive, setIsActive] = useState("");
+
+  const submit = () => {
+    const updates: Record<string, unknown> = {};
+    if (clauseType) updates.clause_type = clauseType;
+    if (category) updates.category = category;
+    if (applicableMainClauses.trim()) updates.applicable_main_clauses = splitList(applicableMainClauses);
+    if (isActive) updates.is_active = isActive === "true";
+    if (Object.keys(updates).length === 0) return;
+    onSubmit(updates);
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/20 px-4">
+      <section className="w-full max-w-lg rounded-[24px] bg-white p-5 shadow-[0_22px_70px_rgba(42,41,51,0.22)]">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-semibold text-text-primary">批量修改草稿字段</h2>
+            <p className="mt-1 text-sm text-text-secondary">应用到已选 {count} 条，审核状态保持不变。</p>
+          </div>
+          <button type="button" onClick={onClose} className="rounded-full bg-bg-primary px-3 py-2 text-text-secondary hover:text-text-primary">
+            关闭
+          </button>
+        </div>
+        <div className="mt-4 space-y-3">
+          <Field label="类型">
+            <select value={clauseType} onChange={(event) => setClauseType(event.target.value)} className="field-input">
+              <option value="">不修改</option>
+              <option value="main">主险</option>
+              <option value="additional">附加险</option>
+            </select>
+          </Field>
+          <Field label="险类">
+            <select value={category} onChange={(event) => setCategory(event.target.value)} className="field-input">
+              <option value="">不修改</option>
+              {CLAUSE_CATEGORIES.map((item) => <option key={item} value={item}>{item}</option>)}
+            </select>
+          </Field>
+          <Field label="适用主险">
+            <textarea
+              value={applicableMainClauses}
+              onChange={(event) => setApplicableMainClauses(event.target.value)}
+              className="field-input min-h-24 resize-y rounded-[18px] py-3"
+              placeholder="不填则不修改；一行一个，或用逗号分隔"
+            />
+          </Field>
+          <Field label="状态">
+            <select value={isActive} onChange={(event) => setIsActive(event.target.value)} className="field-input">
+              <option value="">不修改</option>
+              <option value="true">有效</option>
+              <option value="false">失效</option>
+            </select>
+          </Field>
+        </div>
+        <div className="mt-5 flex justify-end gap-2">
+          <button type="button" onClick={onClose} className="btn-secondary h-10 px-4 text-sm">取消</button>
+          <button type="button" onClick={submit} disabled={count === 0} className="btn-primary h-10 px-4 text-sm disabled:bg-bg-tertiary disabled:text-text-secondary">
+            应用到已选 {count} 条
+          </button>
+        </div>
+      </section>
+    </div>
   );
 }
 
@@ -980,8 +1154,10 @@ function getUserIssueMessages(item: ClauseImportItem) {
 
 function getJobNextStep(job: ClauseImportJob | null, messages: ClauseImportMessage[]) {
   if (!job) return "第一步：上传条款材料并开始识别。";
-  if (job.status === "running") return "正在读取文件、判断条款边界、生成待确认条款...";
+  if (job.status === "running") return "预处理完成，导入助手正在读取 normalized sources 并识别完整条款。";
   if (job.status === "waiting_user") return "导入助手需要人工确认，请查看处理过程。";
+  if (job.status === "artifact_invalid") return "已生成待导入文件，但校验未通过。可修正 artifact 后重新校验。";
+  if (job.status === "partial_artifacts_ready") return "部分分片已完成，可先重新校验已生成 artifact，或等待系统继续剩余分片。";
   if (job.status === "extracted") return "已识别条款，等待人工确认。";
   if (job.status === "reviewing") return "请确认中间列表中的条款，完成后导入选中的可用条款。";
   if (job.status === "committed") return "导入完成，条款已进入条款库。";
@@ -993,13 +1169,47 @@ function getJobNextStep(job: ClauseImportJob | null, messages: ClauseImportMessa
 
 function getJobFailureText(job: ClauseImportJob) {
   if (job.status === "not_importable") return "未识别到保险条款，请更换材料或检查文件。";
+  if (job.status === "artifact_invalid") {
+    const reason = typeof job.summary?.artifact_validation_error === "string"
+      ? job.summary.artifact_validation_error
+      : "artifact 校验失败。";
+    return `已生成待导入文件，但校验未通过：${reason}`;
+  }
   if (job.status === "extraction_failed") return "识别失败，请重新处理或联系管理员查看日志。";
+  if (job.status === "partial_artifacts_ready") return "部分分片已完成，但还有未完成分片。可尝试重新校验 artifact。";
   if (job.status === "cancelled") return "本次导入已取消。";
   return "导入助手未能生成可审核条款。";
 }
 
+function getPreprocessingSummary(job: ClauseImportJob | null) {
+  const preprocessing = job?.summary?.preprocessing;
+  if (!preprocessing || typeof preprocessing !== "object") return null;
+  const data = preprocessing as Record<string, unknown>;
+  const ok = typeof data.ok_count === "number" ? data.ok_count : 0;
+  const failed = typeof data.failed_count === "number" ? data.failed_count : 0;
+  const skipped = typeof data.skipped_count === "number" ? data.skipped_count : 0;
+  const totalChars = typeof data.total_text_chars === "number" ? data.total_text_chars : 0;
+  const maxChars = typeof data.max_source_text_chars === "number" ? data.max_source_text_chars : 0;
+  const status = typeof data.status === "string" ? data.status : "unknown";
+  const pipeline = job?.summary?.import_pipeline;
+  const chunkText = pipeline && typeof pipeline === "object"
+    ? getImportPipelineSummary(pipeline as Record<string, unknown>)
+    : "";
+  return `预处理 ${status}：成功 ${ok} 个，失败 ${failed} 个，跳过 ${skipped} 个，文本约 ${totalChars.toLocaleString()} chars，最大单源 ${maxChars.toLocaleString()} chars。${chunkText}`;
+}
+
+function getImportPipelineSummary(pipeline: Record<string, unknown>) {
+  const mode = typeof pipeline.mode === "string" ? pipeline.mode : "";
+  if (mode !== "forced_chunk") return "";
+  const chunkCount = typeof pipeline.chunk_count === "number" ? pipeline.chunk_count : 0;
+  const completed = Array.isArray(pipeline.completed_chunks) ? pipeline.completed_chunks.length : 0;
+  const failed = Array.isArray(pipeline.failed_chunks) ? pipeline.failed_chunks.length : 0;
+  return ` 分片模式：已完成 ${completed}/${chunkCount} 批，失败 ${failed} 批。`;
+}
+
 function pickItemUpdates(item: ClauseImportItem) {
   return {
+    clause_type: item.clause_type,
     name: item.name,
     category: item.category,
     is_active: item.is_active,
@@ -1010,11 +1220,11 @@ function pickItemUpdates(item: ClauseImportItem) {
 }
 
 function splitList(value: string) {
-  return value.split(",").map((item) => item.trim()).filter(Boolean);
+  return value.split(/[\n,，]/).map((item) => item.trim()).filter(Boolean);
 }
 
 function isActiveJob(status: string) {
-  return ["running", "waiting_user", "reviewing", "committing"].includes(status);
+  return ["running", "waiting_user", "reviewing", "committing", "partial_artifacts_ready"].includes(status);
 }
 
 function shortId(id: string) {
@@ -1042,8 +1252,10 @@ function statusLabel(value: string) {
     uploaded: "已上传",
     running: "运行中",
     waiting_user: "等待用户",
+    artifact_invalid: "校验失败",
     not_importable: "不可导入",
     extraction_failed: "抽取失败",
+    partial_artifacts_ready: "部分完成",
     extracted: "待确认",
     reviewing: "确认中",
     committing: "入库中",

@@ -68,8 +68,96 @@ class ClauseImportItemsIngestTool(BaseTool):
                 )
                 await db.commit()
             return {"output": json.dumps(result, ensure_ascii=False), "is_error": False}
+        except service.ClauseServiceError as exc:
+            if exc.code == "BAD_ARTIFACT_PATH":
+                return {
+                    "output": (
+                        "artifact_path must stay inside artifact root. "
+                        "If unsure, omit artifact_path and the system will use the default clause_atoms.json."
+                    ),
+                    "is_error": True,
+                }
+            return {"output": f"clause import ingest failed: {exc.message}", "is_error": True}
         except Exception as exc:
             return {"output": f"clause import ingest failed: {exc}", "is_error": True}
+
+
+class ClauseAtomEmitBatchTool(BaseTool):
+    @property
+    def name(self) -> str:
+        return "clause_atom_emit_batch"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Internal import-agent tool: submit structured clause atom fields for the "
+            "current import batch. The system fills original content from normalized "
+            "sources and writes JSON-safe clause artifact files."
+        )
+
+    @property
+    def metadata(self) -> ToolMetadata:
+        return ToolMetadata(
+            default_permission="allow",
+            is_read_only=False,
+            is_destructive=False,
+            is_concurrency_safe=False,
+            can_run_in_background=False,
+            result_compressibility="medium",
+            access_scope="user_scoped",
+            mutates_session_state=True,
+        )
+
+    def schema(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Insurance clause import job UUID."},
+                "chunk_index": {"type": "integer", "description": "Current forced chunk index. Omit only for direct-mode imports."},
+                "items": {
+                    "type": "array",
+                    "description": "Structured clause atom fields. Do not include full content.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "source_id": {"type": "string"},
+                            "name": {"type": "string"},
+                            "clause_type": {"type": "string", "enum": ["main", "additional"]},
+                            "category": {"type": "string", "enum": ["企业财产险", "工程险", "责任险", "其他"]},
+                            "is_active": {"type": "boolean"},
+                            "applicable_main_clauses": {"type": "array", "items": {"type": "string"}},
+                            "tags": {"type": "array", "items": {"type": "string"}},
+                            "metadata": {"type": "object"},
+                        },
+                        "required": ["source_id", "name", "clause_type", "category"],
+                    },
+                },
+            },
+            "required": ["job_id", "items"],
+        }
+
+    async def execute(self, ctx: ToolContext, **kwargs: Any) -> dict[str, Any]:
+        try:
+            job_id = uuid.UUID(str(kwargs["job_id"]))
+            raw_chunk_index = kwargs.get("chunk_index")
+            chunk_index = int(raw_chunk_index) if raw_chunk_index is not None else None
+            items = kwargs.get("items")
+            async with AsyncSessionLocal() as db:
+                job = await service.get_owned_job(db, job_id, uuid.UUID(ctx.user_id))
+                result = await service.emit_clause_atom_batch(
+                    db,
+                    job=job,
+                    chunk_index=chunk_index,
+                    items=items,
+                )
+                await db.commit()
+            return {"output": json.dumps(result, ensure_ascii=False), "is_error": False}
+        except service.ClauseServiceError as exc:
+            payload = {"error": {"code": exc.code, "message": exc.message}}
+            return {"output": json.dumps(payload, ensure_ascii=False), "is_error": True}
+        except Exception as exc:
+            payload = {"error": {"code": "EMIT_FAILED", "message": str(exc)}}
+            return {"output": json.dumps(payload, ensure_ascii=False), "is_error": True}
 
 
 class ClauseCatalogTool(BaseTool):
@@ -250,6 +338,7 @@ class ClauseMatchBatchTool(BaseTool):
 def get_tools() -> list[BaseTool]:
     return [
         ClauseImportItemsIngestTool(),
+        ClauseAtomEmitBatchTool(),
         ClauseCatalogTool(),
         ClauseSearchTool(),
         ClauseReadTool(),

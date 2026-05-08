@@ -22,6 +22,7 @@ router = APIRouter()
 
 class ItemPatchRequest(BaseModel):
     review_status: str | None = Field(default=None, pattern="^(pending|approved|rejected)$")
+    clause_type: str | None = Field(default=None, pattern="^(main|additional)$")
     name: str | None = None
     category: str | None = None
     is_active: bool | None = None
@@ -35,6 +36,11 @@ class BulkReviewRequest(BaseModel):
     review_status: str = Field(pattern="^(approved|rejected)$")
 
 
+class BulkImportItemUpdateRequest(BaseModel):
+    item_ids: list[uuid.UUID] = Field(min_length=1)
+    updates: dict[str, Any] = Field(default_factory=dict)
+
+
 class IngestRequest(BaseModel):
     artifact_path: str | None = None
 
@@ -44,9 +50,21 @@ class MessageRequest(BaseModel):
 
 
 class ClausePatchRequest(BaseModel):
+    clause_type: str | None = Field(default=None, pattern="^(main|additional)$")
+    category: str | None = None
     is_active: bool | None = None
+    applicable_main_clauses: list[str] | None = None
     tags: list[str] | None = None
     metadata_json: dict[str, Any] | None = None
+
+
+class BulkClauseDeleteRequest(BaseModel):
+    clause_ids: list[uuid.UUID] = Field(min_length=1)
+
+
+class BulkClauseUpdateRequest(BaseModel):
+    clause_ids: list[uuid.UUID] = Field(min_length=1)
+    updates: dict[str, Any] = Field(default_factory=dict)
 
 
 def _raise_error(exc: service.ClauseServiceError) -> None:
@@ -102,6 +120,12 @@ async def get_import_job(
 ):
     try:
         job = await service.get_owned_job(db, job_id, current_user.id)
+        job = await service.maybe_auto_ingest_import_job(
+            db,
+            job=job,
+            user_id=current_user.id,
+            user_root=current_user.workspace,
+        )
     except service.ClauseServiceError as exc:
         _raise_error(exc)
     return ok({"job": service.serialize_job(job)})
@@ -148,6 +172,12 @@ async def list_import_job_messages(
 ):
     try:
         job = await service.get_owned_job(db, job_id, current_user.id)
+        job = await service.maybe_auto_ingest_import_job(
+            db,
+            job=job,
+            user_id=current_user.id,
+            user_root=current_user.workspace,
+        )
     except service.ClauseServiceError as exc:
         _raise_error(exc)
     if not job.import_session_id:
@@ -232,6 +262,12 @@ async def list_import_items(
 ):
     try:
         job = await service.get_owned_job(db, job_id, current_user.id)
+        job = await service.maybe_auto_ingest_import_job(
+            db,
+            job=job,
+            user_id=current_user.id,
+            user_root=current_user.workspace,
+        )
     except service.ClauseServiceError as exc:
         _raise_error(exc)
     items = await service.list_import_items(db, job=job)
@@ -273,6 +309,26 @@ async def bulk_review_items(
             job=job,
             item_ids=body.item_ids,
             review_status=body.review_status,
+        )
+    except service.ClauseServiceError as exc:
+        _raise_error(exc)
+    return ok({"items": [service.serialize_item(item) for item in items]})
+
+
+@router.post("/import-jobs/{job_id}/items/bulk-update")
+async def bulk_update_import_items(
+    job_id: uuid.UUID,
+    body: BulkImportItemUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    try:
+        job = await service.get_owned_job(db, job_id, current_user.id)
+        items = await service.bulk_update_import_items(
+            db,
+            job=job,
+            item_ids=body.item_ids,
+            updates=body.updates,
         )
     except service.ClauseServiceError as exc:
         _raise_error(exc)
@@ -336,6 +392,32 @@ async def get_clause(
     return ok({"clause": service.serialize_clause(clause)})
 
 
+@router.post("/clauses/bulk-delete")
+async def bulk_delete_clauses(
+    body: BulkClauseDeleteRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    try:
+        result = await service.bulk_delete_clauses(db, clause_ids=body.clause_ids)
+    except service.ClauseServiceError as exc:
+        _raise_error(exc)
+    return ok(result)
+
+
+@router.post("/clauses/bulk-update")
+async def bulk_update_clauses(
+    body: BulkClauseUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    try:
+        clauses = await service.bulk_update_clauses(db, clause_ids=body.clause_ids, updates=body.updates)
+    except service.ClauseServiceError as exc:
+        _raise_error(exc)
+    return ok({"updated_count": len(clauses), "clauses": [service.serialize_clause(clause, include_content=False) for clause in clauses]})
+
+
 @router.patch("/clauses/{clause_id}")
 async def patch_clause(
     clause_id: uuid.UUID,
@@ -348,3 +430,16 @@ async def patch_clause(
         raise HTTPException(status_code=404, detail={"code": "NOT_FOUND", "message": "Clause not found"})
     clause = await service.update_clause(db, clause=clause, updates=body.model_dump(exclude_unset=True))
     return ok({"clause": service.serialize_clause(clause)})
+
+
+@router.delete("/clauses/{clause_id}")
+async def delete_clause(
+    clause_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    clause = await db.get(InsuranceClause, clause_id)
+    if clause is None:
+        raise HTTPException(status_code=404, detail={"code": "NOT_FOUND", "message": "Clause not found"})
+    await service.delete_clause(db, clause=clause)
+    return ok({"deleted": True, "clause_id": str(clause_id)})

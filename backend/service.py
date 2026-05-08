@@ -16,27 +16,52 @@ from typing import Any
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent.run_models import AgentRun
 from agent.scheduler import enqueue_start
 from core.config import settings
 from session import service as session_svc
 from workspace.manager import get_session_dir
 
 from .models import InsuranceClause, InsuranceClauseImportItem, InsuranceClauseImportJob
+from .preprocess import preprocess_import_job_sources
 
 
 CLAUSE_TYPES = {"main", "additional"}
 CATEGORIES = {"企业财产险", "工程险", "责任险", "其他"}
+CLAUSE_UPDATE_FIELDS = {
+    "clause_type",
+    "category",
+    "is_active",
+    "applicable_main_clauses",
+    "tags",
+    "metadata_json",
+}
+BULK_CLAUSE_UPDATE_FIELDS = {
+    "clause_type",
+    "category",
+    "applicable_main_clauses",
+    "is_active",
+    "tags",
+}
+IMPORT_ITEM_BULK_UPDATE_FIELDS = {
+    "clause_type",
+    "category",
+    "applicable_main_clauses",
+    "is_active",
+    "tags",
+}
 EXTENSION_NAME = "agentd-insurance-clauses"
 IMPORT_AGENT_ID = "clause_importer"
 IMPORT_ALLOWED_TOOLS = [
     "list_dir",
     "file_read",
-    "file_inspect",
-    "bash",
-    "script",
-    "file_write",
-    "clause_import_items_ingest",
+    "clause_atom_emit_batch",
 ]
+IMPORT_DIRECT_SOURCE_LIMIT = 30
+IMPORT_CHUNK_FORCE_SOURCE_LIMIT = 50
+IMPORT_CHUNK_TEXT_FORCE_CHARS = 120000
+IMPORT_DEFAULT_CHUNK_SIZE = 25
+IMPORT_LONG_SOURCE_CHUNK_SIZE = 15
 CLAUSE_SEARCH_DEFAULT_TOP_K = 10
 CLAUSE_SEARCH_MAX_TOP_K = 10
 CLAUSE_SEARCH_MAX_QUERIES = 3
@@ -400,6 +425,797 @@ async def get_owned_job(db: AsyncSession, job_id: uuid.UUID, user_id: uuid.UUID 
     return job
 
 
+def _load_agent_manifest(preprocessing: dict[str, Any]) -> dict[str, Any]:
+    manifest_path = preprocessing.get("manifest_path")
+    if not manifest_path:
+        return {}
+    try:
+        return json.loads(Path(str(manifest_path)).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _source_ids_from_manifest(preprocessing: dict[str, Any]) -> list[str]:
+    manifest = _load_agent_manifest(preprocessing)
+    files = manifest.get("files") if isinstance(manifest, dict) else []
+    source_ids = [
+        str(entry.get("source_id"))
+        for entry in files
+        if isinstance(entry, dict) and entry.get("source_id")
+    ]
+    return source_ids
+
+
+def _source_range_label(source_ids: list[str]) -> str:
+    if not source_ids:
+        return ""
+    if len(source_ids) == 1:
+        return source_ids[0]
+    return f"{source_ids[0]}-{source_ids[-1]}"
+
+
+def _chunk_source_ids(source_ids: list[str], *, chunk_size: int) -> list[list[str]]:
+    return [
+        source_ids[index:index + chunk_size]
+        for index in range(0, len(source_ids), chunk_size)
+    ]
+
+
+def _build_import_pipeline(preprocessing: dict[str, Any], artifact_root: str) -> dict[str, Any]:
+    source_ids = _source_ids_from_manifest(preprocessing)
+    source_count = int(preprocessing.get("source_count") or len(source_ids))
+    total_text_chars = int(preprocessing.get("total_text_chars") or 0)
+    max_source_text_chars = int(preprocessing.get("max_source_text_chars") or 0)
+    force_chunk = (
+        source_count > IMPORT_CHUNK_FORCE_SOURCE_LIMIT
+        or total_text_chars >= IMPORT_CHUNK_TEXT_FORCE_CHARS
+    )
+    mode = "forced_chunk" if force_chunk else "direct"
+    chunk_size = IMPORT_DEFAULT_CHUNK_SIZE
+    if force_chunk and max_source_text_chars >= 30000:
+        chunk_size = IMPORT_LONG_SOURCE_CHUNK_SIZE
+    chunks: list[dict[str, Any]] = []
+    if force_chunk:
+        for index, chunk_ids in enumerate(_chunk_source_ids(source_ids, chunk_size=chunk_size), start=1):
+            chunks.append({
+                "index": index,
+                "source_ids": chunk_ids,
+                "source_range": _source_range_label(chunk_ids),
+                "artifact_path": str(Path(artifact_root) / f"clause_atoms_part_{index:03d}.json"),
+                "status": "pending",
+                "item_count": 0,
+            })
+    return {
+        "mode": mode,
+        "chunk_size": chunk_size if force_chunk else None,
+        "source_count": source_count,
+        "total_text_chars": total_text_chars,
+        "max_source_text_chars": max_source_text_chars,
+        "avg_source_text_chars": int(preprocessing.get("avg_source_text_chars") or 0),
+        "large_source_ids": list(preprocessing.get("large_source_ids") or []),
+        "chunk_count": len(chunks),
+        "current_chunk_index": 1 if chunks else None,
+        "completed_chunks": [],
+        "failed_chunks": [],
+        "chunks": chunks,
+    }
+
+
+def _refresh_preprocessing_paths(job: InsuranceClauseImportJob) -> None:
+    summary = dict(job.summary or {})
+    preprocessing = dict(summary.get("preprocessing") or {})
+    if not preprocessing:
+        return
+    source_dir = Path(job.artifact_root) / "preprocessed_sources"
+    preprocessing["source_dir"] = str(source_dir)
+    preprocessing["manifest_path"] = str(source_dir / "manifest.json")
+    preprocessing["system_manifest_path"] = str(source_dir / "manifest.system.json")
+    _rewrite_preprocessing_manifest_paths(source_dir)
+    summary["preprocessing"] = preprocessing
+    pipeline = dict(summary.get("import_pipeline") or {})
+    chunks = []
+    for chunk in pipeline.get("chunks") or []:
+        if not isinstance(chunk, dict):
+            continue
+        index = int(chunk.get("index") or len(chunks) + 1)
+        chunks.append({
+            **chunk,
+            "artifact_path": str(Path(job.artifact_root) / f"clause_atoms_part_{index:03d}.json"),
+        })
+    if pipeline:
+        pipeline["chunks"] = chunks
+        summary["import_pipeline"] = pipeline
+    job.summary = summary
+
+
+def _rewrite_preprocessing_manifest_paths(source_dir: Path) -> None:
+    """Refresh manifest paths after artifacts are copied into a new session.
+
+    Forced-chunk imports create a fresh internal session per batch. The artifact
+    directory is copied forward, so manifest files can contain absolute
+    normalized paths from a previous session. Rewrite them to the current
+    artifact root before the next import agent reads them.
+    """
+    for manifest_name in ("manifest.json", "manifest.system.json"):
+        manifest_path = source_dir / manifest_name
+        if not manifest_path.exists():
+            continue
+        try:
+            payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        files = payload.get("files")
+        if not isinstance(files, list):
+            continue
+        changed = False
+        for entry in files:
+            if not isinstance(entry, dict) or not entry.get("source_id"):
+                continue
+            candidate = source_dir / f"{entry['source_id']}.md"
+            if candidate.exists() and entry.get("normalized_text_path") != str(candidate):
+                entry["normalized_text_path"] = str(candidate)
+                changed = True
+        if changed:
+            manifest_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _current_import_chunk(job: InsuranceClauseImportJob) -> dict[str, Any] | None:
+    pipeline = (job.summary or {}).get("import_pipeline") or {}
+    current_index = pipeline.get("current_chunk_index")
+    if current_index is None:
+        return None
+    for chunk in pipeline.get("chunks") or []:
+        if isinstance(chunk, dict) and int(chunk.get("index") or 0) == int(current_index):
+            return chunk
+    return None
+
+
+def _build_import_user_message(
+    *,
+    job: InsuranceClauseImportJob,
+    preprocessing: dict[str, Any],
+    pipeline: dict[str, Any],
+    chunk: dict[str, Any] | None = None,
+) -> str:
+    artifact_path = str(Path(job.artifact_root) / "clause_atoms.json")
+    lines = [
+        "Import insurance clauses from normalized source bundle.",
+        "",
+        f"manifest_path: {preprocessing['manifest_path']}",
+        f"source_dir: {preprocessing['source_dir']}",
+        f"artifact_path: {artifact_path if chunk is None else chunk['artifact_path']}",
+        f"source_count: {preprocessing.get('source_count', 0)}",
+        f"total_text_chars: {preprocessing.get('total_text_chars', 0)}",
+        f"max_source_text_chars: {preprocessing.get('max_source_text_chars', 0)}",
+        f"avg_source_text_chars: {preprocessing.get('avg_source_text_chars', 0)}",
+    ]
+    large_source_ids = preprocessing.get("large_source_ids") or []
+    if large_source_ids:
+        lines.append(f"large_source_ids: {', '.join(map(str, large_source_ids))}")
+    if chunk is not None:
+        lines.extend([
+            "",
+            "mode: forced_chunk",
+            f"chunk_index: {chunk['index']}",
+            f"chunk_count: {pipeline.get('chunk_count', 0)}",
+            f"chunk_source_range: {chunk.get('source_range', '')}",
+            f"chunk_source_ids: {', '.join(chunk.get('source_ids') or [])}",
+            "",
+            "Read manifest first, then read only the chunk_source_ids listed above.",
+            "Use clause_atom_emit_batch with job_id and chunk_index to submit extracted atom fields.",
+            "Do not write clause_atoms_part_NNN.json or clause_atoms.json directly.",
+            "Do not include full clause content; the system fills content from normalized sources.",
+            "After clause_atom_emit_batch accepts this chunk, stop.",
+            "Do not read original uploads.",
+        ])
+    else:
+        lines.extend([
+            "",
+            "Read manifest first. Estimate task size before reading all sources.",
+            "Use clause_atom_emit_batch with job_id to submit extracted atom fields.",
+            "Do not write clause_atoms.json directly.",
+            "Do not include full clause content; the system fills content from normalized sources.",
+            "Do not read original uploads.",
+        ])
+    return "\n".join(lines)
+
+
+async def _enqueue_import_agent_run(
+    db: AsyncSession,
+    *,
+    job: InsuranceClauseImportJob,
+    user_id: uuid.UUID,
+    user_root: str,
+    model_id: str | None = None,
+) -> AgentRun:
+    model_id = model_id or settings.default_model_id
+    session = await session_svc.create_session(
+        db,
+        user_id=user_id,
+        model_id=model_id,
+        title=f"Clause import {job.id}",
+        agent_id=IMPORT_AGENT_ID,
+        is_internal=True,
+    )
+    session_dir = get_session_dir(user_root, str(session.id))
+    from permission.policy import SessionPolicy, save_policy
+    save_policy(session_dir, SessionPolicy(mode="fsd"))
+    _move_job_files_into_session_workspace(job, session_dir)
+    _refresh_preprocessing_paths(job)
+
+    summary = dict(job.summary or {})
+    preprocessing = dict(summary.get("preprocessing") or {})
+    pipeline = dict(summary.get("import_pipeline") or {})
+    chunk = _current_import_chunk(job) if pipeline.get("mode") == "forced_chunk" else None
+    user_message = _build_import_user_message(
+        job=job,
+        preprocessing=preprocessing,
+        pipeline=pipeline,
+        chunk=chunk,
+    )
+    msg = await session_svc.create_message(
+        db,
+        session_id=session.id,
+        role="user",
+        parts=[{"type": "text", "content": user_message, "origin": "clause_import_job"}],
+    )
+    run = await enqueue_start(db, session.id, payload={
+        "user_message": user_message,
+        "user_id": str(user_id),
+        "user_root": user_root,
+        "session_dir": session_dir,
+        "agent_id": IMPORT_AGENT_ID,
+        "model_id": model_id,
+        "user_message_ref": str(msg.id),
+        "tool_profile": "child",
+        "allowed_tools": IMPORT_ALLOWED_TOOLS,
+    })
+    await session_svc.update_session_status(db, session.id, "queued")
+    job.import_session_id = session.id
+    job.agent_run_id = run.id
+    return run
+
+
+async def maybe_auto_ingest_import_job(
+    db: AsyncSession,
+    *,
+    job: InsuranceClauseImportJob,
+    user_id: uuid.UUID | None = None,
+    user_root: str | None = None,
+) -> InsuranceClauseImportJob:
+    """Advance a completed import-agent run into deterministic artifact ingest.
+
+    The import agent only needs to write ``clause_atoms.json``. This polling
+    hook keeps the DB transition deterministic even when local models forget
+    to call the compatibility ingest tool.
+    """
+    if job.status != "running" or not job.agent_run_id:
+        return job
+
+    run = await db.get(AgentRun, job.agent_run_id)
+    if run is None or run.status not in {"completed", "failed", "cancelled"}:
+        return job
+
+    summary = {
+        **(job.summary or {}),
+        "agent_run_status": run.status,
+        "auto_ingest_attempted": True,
+    }
+    job.summary = summary
+    pipeline = dict(summary.get("import_pipeline") or {})
+    if pipeline.get("mode") == "forced_chunk":
+        chunk_result = await _advance_forced_chunk_import(
+            db,
+            job=job,
+            run=run,
+            user_id=user_id,
+            user_root=user_root,
+        )
+        if chunk_result:
+            return job
+
+    try:
+        await ingest_clause_atoms(db, job=job)
+        if run.status != "completed":
+            job.summary = {
+                **(job.summary or {}),
+                "agent_run_status": run.status,
+                "artifact_available": True,
+                "artifact_ingested_after_failed_run": True,
+            }
+    except ClauseServiceError as exc:
+        if run.status == "completed" and exc.code == "INVALID_ARTIFACT":
+            job.status = "artifact_invalid"
+        elif exc.code == "INVALID_ARTIFACT":
+            job.status = "artifact_invalid"
+        else:
+            job.status = "extraction_failed"
+        job.current_phase = job.status
+        base_error = exc.message
+        if run.status != "completed" and exc.code == "NOT_FOUND":
+            base_error = run.error or exc.message
+        job.error = _user_artifact_error(base_error)
+        job.summary = {
+            **summary,
+            "artifact_path": str(Path(job.artifact_root) / "clause_atoms.json"),
+            "artifact_available": exc.code != "NOT_FOUND",
+            "artifact_validation_error": job.error,
+        }
+        job.completed_at = datetime.now(timezone.utc)
+        job.updated_at = datetime.now(timezone.utc)
+        await db.flush()
+    return job
+
+
+async def _advance_forced_chunk_import(
+    db: AsyncSession,
+    *,
+    job: InsuranceClauseImportJob,
+    run: AgentRun,
+    user_id: uuid.UUID | None,
+    user_root: str | None,
+) -> bool:
+    summary = dict(job.summary or {})
+    pipeline = dict(summary.get("import_pipeline") or {})
+    chunk = _current_import_chunk(job)
+    if not chunk:
+        return False
+
+    part_path = Path(str(chunk.get("artifact_path") or ""))
+    try:
+        part_payload = _load_clause_artifact_payload(part_path, expected_name=part_path.name)
+    except ClauseServiceError as exc:
+        completed_chunks = list(pipeline.get("completed_chunks") or [])
+        failed_chunks = list(pipeline.get("failed_chunks") or [])
+        failed_chunks = [*failed_chunks, {
+            "index": chunk.get("index"),
+            "source_range": chunk.get("source_range"),
+            "artifact_path": str(part_path),
+            "error": exc.message,
+            "agent_run_status": run.status,
+        }]
+        pipeline["failed_chunks"] = failed_chunks
+        _replace_pipeline_chunk(pipeline, chunk.get("index"), {
+            **chunk,
+            "status": "failed",
+            "error": exc.message,
+            "agent_run_status": run.status,
+        })
+        summary["import_pipeline"] = pipeline
+        job.summary = summary
+        job.status = "partial_artifacts_ready" if completed_chunks else "extraction_failed"
+        job.current_phase = "extraction_partial" if completed_chunks else "extraction_failed"
+        job.error = _user_artifact_error(exc.message if run.status == "completed" else (run.error or exc.message))
+        job.completed_at = datetime.now(timezone.utc)
+        job.updated_at = datetime.now(timezone.utc)
+        await db.flush()
+        return True
+
+    source_summary = part_payload.get("source_summary") if isinstance(part_payload.get("source_summary"), dict) else {}
+    emitted_source_ids = {
+        str(source_id)
+        for source_id in (source_summary.get("emitted_source_ids") or [])
+    }
+    expected_source_ids = {
+        str(source_id)
+        for source_id in (chunk.get("source_ids") or [])
+    }
+    missing_source_ids = sorted(expected_source_ids - emitted_source_ids) if emitted_source_ids else []
+    if missing_source_ids:
+        completed_chunks = list(pipeline.get("completed_chunks") or [])
+        failed_chunks = [*list(pipeline.get("failed_chunks") or []), {
+            "index": chunk.get("index"),
+            "source_range": chunk.get("source_range"),
+            "artifact_path": str(part_path),
+            "missing_source_ids": missing_source_ids,
+            "agent_run_status": run.status,
+        }]
+        pipeline["failed_chunks"] = failed_chunks
+        _replace_pipeline_chunk(pipeline, chunk.get("index"), {
+            **chunk,
+            "status": "partial",
+            "missing_source_ids": missing_source_ids,
+            "agent_run_status": run.status,
+        })
+        summary["import_pipeline"] = pipeline
+        job.summary = summary
+        job.status = "partial_artifacts_ready" if completed_chunks else "extraction_failed"
+        job.current_phase = "extraction_partial" if completed_chunks else "extraction_failed"
+        job.error = f"Chunk {chunk.get('index')} is missing emitted sources: {', '.join(missing_source_ids[:10])}"
+        job.completed_at = datetime.now(timezone.utc)
+        job.updated_at = datetime.now(timezone.utc)
+        await db.flush()
+        return True
+
+    item_count = len(part_payload.get("items") or [])
+    completed_entry = {
+        "index": chunk.get("index"),
+        "source_range": chunk.get("source_range"),
+        "artifact_path": str(part_path),
+        "item_count": item_count,
+        "agent_run_status": run.status,
+    }
+    completed_chunks = [
+        entry for entry in pipeline.get("completed_chunks") or []
+        if int(entry.get("index") or 0) != int(chunk.get("index") or 0)
+    ]
+    completed_chunks.append(completed_entry)
+    completed_chunks.sort(key=lambda entry: int(entry.get("index") or 0))
+    pipeline["completed_chunks"] = completed_chunks
+    _replace_pipeline_chunk(pipeline, chunk.get("index"), {
+        **chunk,
+        "status": "completed",
+        "item_count": item_count,
+        "agent_run_status": run.status,
+    })
+    next_chunk = _next_pending_chunk(pipeline)
+    summary["import_pipeline"] = pipeline
+    job.summary = summary
+
+    if next_chunk:
+        pipeline["current_chunk_index"] = next_chunk["index"]
+        _replace_pipeline_chunk(pipeline, next_chunk["index"], {
+            **next_chunk,
+            "status": "queued",
+        })
+        summary["import_pipeline"] = pipeline
+        job.summary = summary
+        if user_id is None or user_root is None:
+            job.status = "partial_artifacts_ready"
+            job.current_phase = "partial_artifacts_ready"
+            job.error = "Partial artifacts are ready; open the import job as an admin to continue remaining chunks."
+            job.updated_at = datetime.now(timezone.utc)
+            await db.flush()
+            return True
+        await _enqueue_import_agent_run(
+            db,
+            job=job,
+            user_id=user_id,
+            user_root=user_root,
+            model_id=(run.payload or {}).get("model_id") if hasattr(run, "payload") else None,
+        )
+        job.status = "running"
+        job.current_phase = "agent_running"
+        job.error = None
+        job.updated_at = datetime.now(timezone.utc)
+        await db.flush()
+        return True
+
+    pipeline["current_chunk_index"] = None
+    summary["import_pipeline"] = pipeline
+    job.summary = summary
+    job.current_phase = "merging_artifacts"
+    job.updated_at = datetime.now(timezone.utc)
+    await db.flush()
+    try:
+        await ingest_clause_atoms(db, job=job)
+        job.summary = {
+            **(job.summary or {}),
+            "agent_run_status": run.status,
+            "artifact_ingested_after_failed_run": run.status != "completed",
+        }
+        await db.flush()
+    except ClauseServiceError as exc:
+        job.status = "artifact_invalid" if exc.code == "INVALID_ARTIFACT" else "extraction_failed"
+        job.current_phase = job.status
+        job.error = _user_artifact_error(exc.message)
+        job.summary = {
+            **(job.summary or {}),
+            "artifact_validation_error": job.error,
+        }
+        job.completed_at = datetime.now(timezone.utc)
+        job.updated_at = datetime.now(timezone.utc)
+        await db.flush()
+    return True
+
+
+def _replace_pipeline_chunk(pipeline: dict[str, Any], index: Any, updated: dict[str, Any]) -> None:
+    chunks = []
+    for chunk in pipeline.get("chunks") or []:
+        if isinstance(chunk, dict) and int(chunk.get("index") or 0) == int(index or 0):
+            chunks.append(updated)
+        else:
+            chunks.append(chunk)
+    pipeline["chunks"] = chunks
+
+
+def _next_pending_chunk(pipeline: dict[str, Any]) -> dict[str, Any] | None:
+    for chunk in pipeline.get("chunks") or []:
+        if isinstance(chunk, dict) and chunk.get("status") in {"pending", "queued"}:
+            completed = {
+                int(entry.get("index") or 0)
+                for entry in pipeline.get("completed_chunks") or []
+                if isinstance(entry, dict)
+            }
+            if int(chunk.get("index") or 0) not in completed:
+                return chunk
+    return None
+
+
+def _manifest_sources_by_id(job: InsuranceClauseImportJob) -> dict[str, dict[str, Any]]:
+    preprocessing = (job.summary or {}).get("preprocessing") or {}
+    manifest = _load_agent_manifest(preprocessing)
+    files = manifest.get("files") if isinstance(manifest, dict) else []
+    return {
+        str(entry["source_id"]): entry
+        for entry in files
+        if isinstance(entry, dict) and entry.get("source_id")
+    }
+
+
+def _current_allowed_emit_source_ids(job: InsuranceClauseImportJob, chunk_index: int | None) -> tuple[set[str], dict[str, Any] | None]:
+    pipeline = (job.summary or {}).get("import_pipeline") or {}
+    if pipeline.get("mode") == "forced_chunk":
+        if chunk_index is None:
+            return set(), None
+        current_index = int(pipeline.get("current_chunk_index") or 0)
+        if int(chunk_index) != current_index:
+            return set(), None
+        for chunk in pipeline.get("chunks") or []:
+            if isinstance(chunk, dict) and int(chunk.get("index") or 0) == current_index:
+                return {str(source_id) for source_id in (chunk.get("source_ids") or [])}, chunk
+        return set(), None
+    return set(_manifest_sources_by_id(job).keys()), None
+
+
+def _emit_store_path(job: InsuranceClauseImportJob, chunk_index: int | None) -> Path:
+    store_dir = Path(job.artifact_root) / "emit_store"
+    store_dir.mkdir(parents=True, exist_ok=True)
+    if chunk_index:
+        return store_dir / f"chunk_{int(chunk_index):03d}.json"
+    return store_dir / "direct.json"
+
+
+def _emit_artifact_path(job: InsuranceClauseImportJob, chunk_index: int | None) -> Path:
+    if chunk_index:
+        return Path(job.artifact_root) / f"clause_atoms_part_{int(chunk_index):03d}.json"
+    return Path(job.artifact_root) / "clause_atoms.json"
+
+
+def _load_emit_store(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {"schema_version": "insurance_clause_emit_store.v1", "sources": {}}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"schema_version": "insurance_clause_emit_store.v1", "sources": {}}
+    if not isinstance(payload, dict) or not isinstance(payload.get("sources"), dict):
+        return {"schema_version": "insurance_clause_emit_store.v1", "sources": {}}
+    return payload
+
+
+def _source_text_from_manifest_entry(job: InsuranceClauseImportJob, entry: dict[str, Any]) -> tuple[str, Path]:
+    artifact_root = Path(job.artifact_root).resolve()
+    source_id = str(entry.get("source_id") or "").strip()
+    current_path = artifact_root / "preprocessed_sources" / f"{source_id}.md" if source_id else None
+    if current_path and current_path.exists():
+        path = current_path.resolve()
+    else:
+        raw_path = entry.get("normalized_text_path")
+        if not raw_path:
+            raise ClauseServiceError("SOURCE_NOT_FOUND", "normalized_text_path is missing", 400)
+        path = Path(str(raw_path)).resolve()
+    try:
+        path.relative_to(artifact_root)
+    except ValueError as exc:
+        raise ClauseServiceError("BAD_SOURCE_PATH", "normalized source path must stay inside artifact root", 400) from exc
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ClauseServiceError("SOURCE_NOT_FOUND", f"normalized source not found: {entry.get('source_id')}", 404) from exc
+    return _strip_source_frontmatter(text), path
+
+
+def _strip_source_frontmatter(text: str) -> str:
+    if not text.startswith("---\n"):
+        return text.strip()
+    marker = "\n---\n"
+    end = text.find(marker, 4)
+    if end == -1:
+        return text.strip()
+    return text[end + len(marker):].strip()
+
+
+def _normalize_emit_atom(
+    *,
+    job: InsuranceClauseImportJob,
+    source_id: str,
+    raw: dict[str, Any],
+    source_entry: dict[str, Any],
+) -> dict[str, Any]:
+    content, normalized_path = _source_text_from_manifest_entry(job, source_entry)
+    clause_type = str(raw.get("clause_type") or "").strip()
+    name = str(raw.get("name") or "").strip()
+    category = str(raw.get("category") or "其他").strip() or "其他"
+    if clause_type not in CLAUSE_TYPES:
+        raise ClauseServiceError("BAD_CLAUSE_TYPE", "clause_type must be main or additional", 400)
+    if not name:
+        raise ClauseServiceError("BAD_EMIT_ITEM", "name is required", 400)
+    if category not in CATEGORIES:
+        raise ClauseServiceError("BAD_CATEGORY", "险类只支持：企业财产险、工程险、责任险、其他", 400)
+    metadata = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
+    metadata = {
+        **metadata,
+        "source_id": source_id,
+        "original_filename": source_entry.get("original_filename"),
+    }
+    return {
+        "source_id": source_id,
+        "clause_type": clause_type,
+        "name": name,
+        "category": category,
+        "is_active": bool(raw.get("is_active", True)),
+        "content": content,
+        "applicable_main_clauses": raw.get("applicable_main_clauses") if isinstance(raw.get("applicable_main_clauses"), list) else [],
+        "tags": raw.get("tags") if isinstance(raw.get("tags"), list) else [],
+        "source_ref": {
+            "file": str(normalized_path),
+            "section": source_id,
+        },
+        "metadata": metadata,
+    }
+
+
+def _artifact_from_emit_store(
+    *,
+    job: InsuranceClauseImportJob,
+    store: dict[str, Any],
+    chunk_index: int | None,
+) -> tuple[Path, dict[str, Any]]:
+    source_map = _manifest_sources_by_id(job)
+    emitted_source_ids: list[str] = []
+    files: list[str] = []
+    items: list[dict[str, Any]] = []
+    sources = store.get("sources") if isinstance(store.get("sources"), dict) else {}
+    for source_id in sorted(sources):
+        source_payload = sources[source_id]
+        if not isinstance(source_payload, dict):
+            continue
+        source_items = source_payload.get("items") if isinstance(source_payload.get("items"), list) else []
+        if not source_items:
+            continue
+        emitted_source_ids.append(source_id)
+        entry = source_map.get(source_id) or {}
+        if entry.get("original_filename"):
+            files.append(str(entry["original_filename"]))
+        for item in source_items:
+            if not isinstance(item, dict):
+                continue
+            item_payload = {key: value for key, value in item.items() if key != "source_id"}
+            items.append(item_payload)
+    artifact = {
+        "schema_version": "insurance_clauses.v1",
+        "source_summary": {
+            "files": _dedupe_preserve_order(files),
+            "importability": "importable" if items else "not_importable",
+            "notes": [],
+            "emitted_source_ids": emitted_source_ids,
+            "emit_store_path": str(_emit_store_path(job, chunk_index)),
+        },
+        "items": items,
+    }
+    artifact_path = _emit_artifact_path(job, chunk_index)
+    artifact_path.write_text(json.dumps(artifact, ensure_ascii=False, indent=2), encoding="utf-8")
+    return artifact_path, artifact
+
+
+async def emit_clause_atom_batch(
+    db: AsyncSession,
+    *,
+    job: InsuranceClauseImportJob,
+    chunk_index: int | None,
+    items: list[Any],
+) -> dict[str, Any]:
+    if not isinstance(items, list):
+        raise ClauseServiceError("BAD_EMIT_BATCH", "items must be a list", 400)
+    source_map = _manifest_sources_by_id(job)
+    allowed_source_ids, chunk = _current_allowed_emit_source_ids(job, chunk_index)
+    if not allowed_source_ids:
+        return {
+            "accepted": 0,
+            "already_accepted": 0,
+            "conflicts": [],
+            "rejected": [{"source_id": None, "error": "No active import chunk accepts emitted atoms."}],
+            "artifact_items": 0,
+            "artifact_path": str(_emit_artifact_path(job, chunk_index)),
+        }
+    store_path = _emit_store_path(job, chunk_index)
+    store = _load_emit_store(store_path)
+    sources = store.setdefault("sources", {})
+    accepted = 0
+    already_accepted = 0
+    rejected: list[dict[str, Any]] = []
+    conflicts: list[dict[str, Any]] = []
+    grouped: dict[str, list[dict[str, Any]]] = {}
+
+    for raw in items:
+        if not isinstance(raw, dict):
+            rejected.append({"source_id": None, "error": "item must be an object"})
+            continue
+        source_id = str(raw.get("source_id") or "").strip()
+        if not source_id:
+            rejected.append({"source_id": None, "error": "source_id is required"})
+            continue
+        if source_id not in allowed_source_ids:
+            rejected.append({"source_id": source_id, "error": f"{source_id} is outside current chunk"})
+            continue
+        source_entry = source_map.get(source_id)
+        if not source_entry:
+            rejected.append({"source_id": source_id, "error": f"{source_id} is not in manifest"})
+            continue
+        try:
+            atom = _normalize_emit_atom(
+                job=job,
+                source_id=source_id,
+                raw=raw,
+                source_entry=source_entry,
+            )
+        except ClauseServiceError as exc:
+            rejected.append({"source_id": source_id, "error": exc.message})
+            continue
+        grouped.setdefault(source_id, []).append(atom)
+
+    for source_id, source_items in grouped.items():
+        existing = sources.get(source_id)
+        if isinstance(existing, dict) and isinstance(existing.get("items"), list):
+            if existing["items"] == source_items:
+                already_accepted += len(source_items)
+            else:
+                conflicts.append({
+                    "source_id": source_id,
+                    "error": "source_id already emitted with different fields",
+                })
+            continue
+        sources[source_id] = {
+            "source_id": source_id,
+            "items": source_items,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        accepted += len(source_items)
+
+    store_path.write_text(json.dumps(store, ensure_ascii=False, indent=2), encoding="utf-8")
+    artifact_path, artifact = _artifact_from_emit_store(job=job, store=store, chunk_index=chunk_index)
+    missing_source_ids = sorted(allowed_source_ids - set((artifact.get("source_summary") or {}).get("emitted_source_ids") or []))
+    summary = {
+        **(job.summary or {}),
+        "emit": {
+            **((job.summary or {}).get("emit") or {}),
+            str(chunk_index or "direct"): {
+                "store_path": str(store_path),
+                "artifact_path": str(artifact_path),
+                "accepted": accepted,
+                "already_accepted": already_accepted,
+                "rejected": rejected,
+                "conflicts": conflicts,
+                "artifact_items": len(artifact.get("items") or []),
+                "missing_source_ids": missing_source_ids,
+            },
+        },
+    }
+    if chunk is not None:
+        pipeline = dict(summary.get("import_pipeline") or {})
+        _replace_pipeline_chunk(pipeline, chunk_index, {
+            **chunk,
+            "status": "emitting",
+            "artifact_path": str(artifact_path),
+            "artifact_items": len(artifact.get("items") or []),
+            "missing_source_ids": missing_source_ids,
+        })
+        summary["import_pipeline"] = pipeline
+    job.summary = summary
+    job.updated_at = datetime.now(timezone.utc)
+    await db.flush()
+    return {
+        "accepted": accepted,
+        "already_accepted": already_accepted,
+        "conflicts": conflicts,
+        "rejected": rejected,
+        "artifact_items": len(artifact.get("items") or []),
+        "artifact_path": str(artifact_path),
+        "missing_source_ids": missing_source_ids,
+    }
+
+
 async def start_import_job(
     db: AsyncSession,
     *,
@@ -407,7 +1223,7 @@ async def start_import_job(
     user_id: uuid.UUID,
     user_root: str,
 ) -> InsuranceClauseImportJob:
-    if job.status not in {"uploaded", "waiting_user", "extraction_failed"}:
+    if job.status not in {"uploaded", "waiting_user", "extraction_failed", "artifact_invalid"}:
         raise ClauseServiceError("CONFLICT", f"Cannot start job in status {job.status}", 409)
 
     model_id = settings.default_model_id
@@ -423,16 +1239,33 @@ async def start_import_job(
     from permission.policy import SessionPolicy, save_policy
     save_policy(session_dir, SessionPolicy(mode="fsd"))
     _move_job_files_into_session_workspace(job, session_dir)
-    uploaded_files = (job.summary or {}).get("uploaded_files", [])
-    artifact_path = str(Path(job.artifact_root) / "clause_atoms.json")
-    user_message = (
-        "Import insurance clauses from the uploaded source files.\n\n"
-        f"Job id: {job.id}\n"
-        f"Upload directory: {job.upload_root}\n"
-        f"Artifact directory: {job.artifact_root}\n"
-        f"Expected artifact path: {artifact_path}\n"
-        "Uploaded files:\n"
-        + "\n".join(f"- {path}" for path in uploaded_files)
+    job.current_phase = "preprocessing_sources"
+    job.updated_at = datetime.now(timezone.utc)
+    preprocessing = await preprocess_import_job_sources(job)
+    if preprocessing["status"] == "failed":
+        job.status = "extraction_failed"
+        job.current_phase = "preprocessing_failed"
+        job.error = "Uploaded files could not be converted into normalized sources."
+        job.completed_at = datetime.now(timezone.utc)
+        await db.flush()
+        return job
+
+    pipeline = _build_import_pipeline(preprocessing, job.artifact_root)
+    if pipeline["mode"] == "forced_chunk":
+        first_chunk = pipeline["chunks"][0] if pipeline["chunks"] else None
+        if first_chunk:
+            first_chunk["status"] = "queued"
+        pipeline["current_chunk_index"] = first_chunk["index"] if first_chunk else None
+    job.summary = {
+        **(job.summary or {}),
+        "import_pipeline": pipeline,
+    }
+    chunk = _current_import_chunk(job) if pipeline["mode"] == "forced_chunk" else None
+    user_message = _build_import_user_message(
+        job=job,
+        preprocessing=preprocessing,
+        pipeline=pipeline,
+        chunk=chunk,
     )
     msg = await session_svc.create_message(
         db,
@@ -536,22 +1369,100 @@ def _resolve_artifact_path(job: InsuranceClauseImportJob, artifact_path: str | N
     return resolved
 
 
+def _load_clause_artifact_payload(path: Path, *, expected_name: str = "clause_atoms.json") -> dict[str, Any]:
+    if not path.exists():
+        raise ClauseServiceError("NOT_FOUND", f"{expected_name} not found", 404)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ClauseServiceError("INVALID_ARTIFACT", f"Invalid clause artifact: {exc}", 400) from exc
+    if payload.get("schema_version") != "insurance_clauses.v1":
+        raise ClauseServiceError("INVALID_ARTIFACT", "Unsupported clause artifact schema_version", 400)
+    raw_items = payload.get("items")
+    if raw_items is not None and not isinstance(raw_items, list):
+        raise ClauseServiceError("INVALID_ARTIFACT", "items must be a list", 400)
+    return payload
+
+
+def _part_artifact_paths(job: InsuranceClauseImportJob) -> list[Path]:
+    artifact_root = Path(job.artifact_root)
+    return sorted(artifact_root.glob("clause_atoms_part_*.json"))
+
+
+def _merge_part_artifacts(job: InsuranceClauseImportJob, part_paths: list[Path]) -> tuple[Path, dict[str, Any]]:
+    if not part_paths:
+        raise ClauseServiceError("NOT_FOUND", "clause_atoms.json not found", 404)
+    merged_files: list[str] = []
+    merged_notes: list[Any] = []
+    merged_items: list[Any] = []
+    importability = "importable"
+    part_summaries: list[dict[str, Any]] = []
+    for ordinal, part_path in enumerate(part_paths, start=1):
+        payload = _load_clause_artifact_payload(part_path, expected_name=part_path.name)
+        source_summary = payload.get("source_summary") if isinstance(payload.get("source_summary"), dict) else {}
+        part_importability = source_summary.get("importability", "importable")
+        if part_importability == "not_importable" and not payload.get("items"):
+            importability = "not_importable" if importability != "importable" else importability
+        files = source_summary.get("files") if isinstance(source_summary.get("files"), list) else []
+        notes = source_summary.get("notes") if isinstance(source_summary.get("notes"), list) else []
+        merged_files.extend(str(item) for item in files)
+        merged_notes.extend(notes)
+        items = payload.get("items") if isinstance(payload.get("items"), list) else []
+        merged_items.extend(items)
+        part_summaries.append({
+            "index": ordinal,
+            "artifact_path": str(part_path),
+            "item_count": len(items),
+            "importability": part_importability,
+        })
+    if merged_items:
+        importability = "importable"
+    merged_payload = {
+        "schema_version": "insurance_clauses.v1",
+        "source_summary": {
+            "files": _dedupe_preserve_order(merged_files),
+            "importability": importability,
+            "notes": merged_notes,
+            "merged_from_part_artifacts": [str(path) for path in part_paths],
+        },
+        "items": merged_items,
+    }
+    final_path = Path(job.artifact_root) / "clause_atoms.json"
+    final_path.write_text(json.dumps(merged_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return final_path, {
+        "merged_part_count": len(part_paths),
+        "merged_item_count": len(merged_items),
+        "part_artifacts": part_summaries,
+    }
+
+
+def _dedupe_preserve_order(values: list[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for value in values:
+        if value in seen:
+            continue
+        seen.add(value)
+        result.append(value)
+    return result
+
+
 async def ingest_clause_atoms(
     db: AsyncSession,
     *,
     job: InsuranceClauseImportJob,
     artifact_path: str | None = None,
 ) -> dict[str, Any]:
-    path = _resolve_artifact_path(job, artifact_path)
-    if not path.exists():
-        raise ClauseServiceError("NOT_FOUND", "clause_atoms.json not found", 404)
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ClauseServiceError("INVALID_ARTIFACT", f"Invalid clause artifact: {exc}", 400) from exc
+    if job.status == "committed":
+        raise ClauseServiceError("CONFLICT", "Committed job cannot be re-ingested", 409)
+    if job.status == "cancelled":
+        raise ClauseServiceError("CONFLICT", "Cancelled job cannot be ingested", 409)
 
-    if payload.get("schema_version") != "insurance_clauses.v1":
-        raise ClauseServiceError("INVALID_ARTIFACT", "Unsupported clause artifact schema_version", 400)
+    path = _resolve_artifact_path(job, artifact_path)
+    merge_summary: dict[str, Any] = {}
+    if not path.exists() and artifact_path is None:
+        path, merge_summary = _merge_part_artifacts(job, _part_artifact_paths(job))
+    payload = _load_clause_artifact_payload(path, expected_name=path.name)
 
     source_summary = payload.get("source_summary") or {}
     importability = source_summary.get("importability", "importable")
@@ -559,7 +1470,12 @@ async def ingest_clause_atoms(
     if importability == "not_importable":
         job.status = "not_importable"
         job.current_phase = "not_importable"
-        job.summary = {"source_summary": source_summary, "artifact_path": str(path)}
+        job.summary = {
+            **(job.summary or {}),
+            "source_summary": source_summary,
+            "artifact_path": str(path),
+            **merge_summary,
+        }
         job.completed_at = datetime.now(timezone.utc)
         await db.flush()
         return {"status": job.status, "items": []}
@@ -578,9 +1494,11 @@ async def ingest_clause_atoms(
     job.status = "extracted" if items else "extraction_failed"
     job.current_phase = "draft_ready" if items else "empty_artifact"
     job.summary = {
+        **(job.summary or {}),
         "source_summary": source_summary,
         "artifact_path": str(path),
         "item_count": len(items),
+        **merge_summary,
     }
     job.completed_at = datetime.now(timezone.utc) if not items else None
     job.updated_at = datetime.now(timezone.utc)
@@ -756,7 +1674,7 @@ async def validate_candidate(
     if not content.strip():
         errors.append({"code": "empty_content", "message": "content is required"})
     if category not in CATEGORIES:
-        warnings.append({"code": "unknown_category", "message": "category is outside the C2 seed category set"})
+        warnings.append({"code": "unknown_category", "message": "险类不在当前预设范围内，请确认是否归为“其他”。"})
     if clause_type == "additional" and not applicable_main_clauses:
         warnings.append({"code": "missing_applicable_main_clauses", "message": "additional clauses should list applicable main clauses"})
 
@@ -829,6 +1747,7 @@ async def patch_import_item(
 
     for field in (
         "review_status",
+        "clause_type",
         "name",
         "category",
         "is_active",
@@ -840,7 +1759,9 @@ async def patch_import_item(
             setattr(item, field, updates[field])
 
     item.name = (item.name or "").strip()
+    item.clause_type = _validate_clause_type(item.clause_type)
     item.category = (item.category or "其他").strip() or "其他"
+    _validate_category(item.category)
     item.content = (item.content or "").strip()
     item.normalized_name = normalize_name(item.name)
     item.content_hash_exact = hash_exact(item.content)
@@ -865,6 +1786,54 @@ async def patch_import_item(
     job.updated_at = datetime.now(timezone.utc)
     await db.flush()
     return item
+
+
+async def bulk_update_import_items(
+    db: AsyncSession,
+    *,
+    job: InsuranceClauseImportJob,
+    item_ids: list[uuid.UUID],
+    updates: dict[str, Any],
+) -> list[InsuranceClauseImportItem]:
+    if job.status == "committed":
+        raise ClauseServiceError("CONFLICT", "Committed job cannot be edited", 409)
+    if not item_ids:
+        raise ClauseServiceError("BAD_REQUEST", "item_ids cannot be empty", 400)
+    cleaned = _clean_updates(updates, allowed_fields=IMPORT_ITEM_BULK_UPDATE_FIELDS)
+
+    items = await list_import_items(db, job=job)
+    selected_ids = set(item_ids)
+    selected = [item for item in items if item.id in selected_ids]
+    missing = [str(item_id) for item_id in selected_ids - {item.id for item in selected}]
+    if missing:
+        raise ClauseServiceError("NOT_FOUND", "One or more import items were not found", 404, {"missing_item_ids": missing})
+
+    for item in selected:
+        for field, value in cleaned.items():
+            setattr(item, field, value)
+        item.clause_type = _validate_clause_type(item.clause_type)
+        item.category = (item.category or "其他").strip() or "其他"
+        _validate_category(item.category)
+        duplicate = await validate_candidate(
+            db,
+            clause_type=item.clause_type,
+            name=item.name,
+            normalized_name=item.normalized_name,
+            category=item.category,
+            content=item.content,
+            content_hash_normalized=item.content_hash_normalized,
+            applicable_main_clauses=item.applicable_main_clauses or [],
+        )
+        item.validation_status = duplicate.validation_status
+        item.duplicate_name_clause_id = duplicate.duplicate_name_clause_id
+        item.duplicate_content_clause_id = duplicate.duplicate_content_clause_id
+        item.warnings = duplicate.warnings
+        item.errors = duplicate.errors
+        item.updated_at = datetime.now(timezone.utc)
+    job.status = "reviewing"
+    job.updated_at = datetime.now(timezone.utc)
+    await db.flush()
+    return selected
 
 
 async def bulk_review_items(
@@ -1098,12 +2067,110 @@ def serialize_clause_search_candidate(
 
 
 async def update_clause(db: AsyncSession, *, clause: InsuranceClause, updates: dict[str, Any]) -> InsuranceClause:
-    if "is_active" in updates and updates["is_active"] is not None:
-        clause.is_active = bool(updates["is_active"])
-    if "tags" in updates and updates["tags"] is not None:
-        clause.tags = updates["tags"]
-    if "metadata_json" in updates and updates["metadata_json"] is not None:
-        clause.metadata_json = updates["metadata_json"]
+    cleaned = _clean_updates(updates, allowed_fields=CLAUSE_UPDATE_FIELDS)
+    _apply_clause_updates(clause, cleaned)
     clause.updated_at = datetime.now(timezone.utc)
     await db.flush()
     return clause
+
+
+async def delete_clause(db: AsyncSession, *, clause: InsuranceClause) -> None:
+    await db.delete(clause)
+    await db.flush()
+
+
+async def bulk_delete_clauses(db: AsyncSession, *, clause_ids: list[uuid.UUID]) -> dict[str, Any]:
+    if not clause_ids:
+        raise ClauseServiceError("BAD_REQUEST", "clause_ids cannot be empty", 400)
+    clauses = await _get_clauses_by_ids(db, clause_ids)
+    missing = [str(clause_id) for clause_id in set(clause_ids) - {clause.id for clause in clauses}]
+    if missing:
+        raise ClauseServiceError("NOT_FOUND", "One or more clauses were not found", 404, {"missing_clause_ids": missing})
+    for clause in clauses:
+        await db.delete(clause)
+    await db.flush()
+    return {"deleted_count": len(clauses), "clause_ids": [str(clause.id) for clause in clauses]}
+
+
+async def bulk_update_clauses(
+    db: AsyncSession,
+    *,
+    clause_ids: list[uuid.UUID],
+    updates: dict[str, Any],
+) -> list[InsuranceClause]:
+    if not clause_ids:
+        raise ClauseServiceError("BAD_REQUEST", "clause_ids cannot be empty", 400)
+    cleaned = _clean_updates(updates, allowed_fields=BULK_CLAUSE_UPDATE_FIELDS)
+    clauses = await _get_clauses_by_ids(db, clause_ids)
+    missing = [str(clause_id) for clause_id in set(clause_ids) - {clause.id for clause in clauses}]
+    if missing:
+        raise ClauseServiceError("NOT_FOUND", "One or more clauses were not found", 404, {"missing_clause_ids": missing})
+    for clause in clauses:
+        _apply_clause_updates(clause, cleaned)
+        clause.updated_at = datetime.now(timezone.utc)
+    await db.flush()
+    return clauses
+
+
+async def _get_clauses_by_ids(db: AsyncSession, clause_ids: list[uuid.UUID]) -> list[InsuranceClause]:
+    rows = await db.execute(select(InsuranceClause).where(InsuranceClause.id.in_(set(clause_ids))))
+    return list(rows.scalars().all())
+
+
+def _clean_updates(updates: dict[str, Any], *, allowed_fields: set[str]) -> dict[str, Any]:
+    cleaned = {key: value for key, value in updates.items() if value is not None}
+    unsupported = sorted(set(cleaned) - allowed_fields)
+    if unsupported:
+        raise ClauseServiceError("BAD_REQUEST", f"Unsupported update fields: {', '.join(unsupported)}", 400)
+    if not cleaned:
+        raise ClauseServiceError("BAD_REQUEST", "updates must include at least one field", 400)
+    if "clause_type" in cleaned:
+        cleaned["clause_type"] = _validate_clause_type(cleaned["clause_type"])
+    if "category" in cleaned:
+        cleaned["category"] = str(cleaned["category"] or "").strip() or "其他"
+        _validate_category(cleaned["category"])
+    for field in ("applicable_main_clauses", "tags"):
+        if field in cleaned:
+            cleaned[field] = _clean_string_list(cleaned[field], field_name=field)
+    if "is_active" in cleaned:
+        cleaned["is_active"] = bool(cleaned["is_active"])
+    return cleaned
+
+
+def _apply_clause_updates(clause: InsuranceClause, updates: dict[str, Any]) -> None:
+    for field in (
+        "clause_type",
+        "category",
+        "is_active",
+        "applicable_main_clauses",
+        "tags",
+        "metadata_json",
+    ):
+        if field in updates:
+            setattr(clause, field, updates[field])
+
+
+def _validate_clause_type(value: Any) -> str:
+    clause_type = str(value or "").strip()
+    if clause_type not in CLAUSE_TYPES:
+        raise ClauseServiceError("BAD_CLAUSE_TYPE", "clause_type must be main or additional", 400)
+    return clause_type
+
+
+def _validate_category(value: Any) -> str:
+    category = str(value or "").strip()
+    if category not in CATEGORIES:
+        raise ClauseServiceError("BAD_CATEGORY", "险类只支持：企业财产险、工程险、责任险、其他", 400)
+    return category
+
+
+def _clean_string_list(value: Any, *, field_name: str) -> list[str]:
+    if not isinstance(value, list):
+        raise ClauseServiceError("BAD_REQUEST", f"{field_name} must be a list", 400)
+    return [str(item).strip() for item in value if str(item).strip()]
+
+
+def _user_artifact_error(message: str) -> str:
+    if "Traceback" in message:
+        return "导入文件校验失败，请检查 clause_atoms.json 格式。"
+    return message
